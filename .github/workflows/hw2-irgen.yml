@@ -19,6 +19,8 @@ jobs:
       - run: |
           mkdir -p results
           cargo test --locked --test test_examples test_examples_irgen_small -- --exact --nocapture 2>&1 | tee results/irgen-small.log
+      - run: cargo test --locked --test test_examples test_examples_irgen_large -- --exact --nocapture 2>&1 | tee results/irgen-large.log
+        if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
