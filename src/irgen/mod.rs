@@ -606,6 +606,50 @@ impl IrgenFunc<'_> {
         })
     }
 
+    fn offset_pointer(
+        &mut self,
+        ptr: ir::Operand,
+        index: ir::Operand,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        let dtype = ptr.dtype();
+        let inner = dtype
+            .get_pointer_inner()
+            .ok_or_else(|| Self::expression_error("pointer required"))?;
+        let size = inner
+            .size_align_of(self.structs)
+            .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+            .0;
+        let index = self.cast_value(index, ir::Dtype::LONG, context)?;
+        let scale = ir::Operand::constant(ir::Constant::int(size as u128, ir::Dtype::LONG));
+        let offset = context.insert_instruction(ir::Instruction::BinOp {
+            op: BinaryOperator::Multiply,
+            lhs: index,
+            rhs: scale,
+            dtype: ir::Dtype::LONG,
+        })?;
+        context.insert_instruction(ir::Instruction::GetElementPtr { ptr, offset, dtype })
+    }
+
+    fn load_or_decay(
+        &mut self,
+        ptr: ir::Operand,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        let dtype = ptr.dtype();
+        match dtype.get_pointer_inner() {
+            Some(ir::Dtype::Function { .. }) => Ok(ptr),
+            Some(ir::Dtype::Array { inner, .. }) => {
+                context.insert_instruction(ir::Instruction::GetElementPtr {
+                    ptr,
+                    offset: ir::Operand::constant(ir::Constant::int(0, ir::Dtype::LONG)),
+                    dtype: ir::Dtype::pointer(inner.deref().clone()),
+                })
+            }
+            _ => context.insert_instruction(ir::Instruction::Load { ptr }),
+        }
+    }
+
     fn translate_lvalue(
         &mut self,
         expression: &Expression,
@@ -624,6 +668,39 @@ impl IrgenFunc<'_> {
                 if unary.node.operator.node == UnaryOperator::Indirection =>
             {
                 self.translate_expr(&unary.node.operand.node, context)
+            }
+            Expression::BinaryOperator(binary)
+                if binary.node.operator.node == BinaryOperator::Index =>
+            {
+                let left = self.translate_expr(&binary.node.lhs.node, context)?;
+                let right = self.translate_expr(&binary.node.rhs.node, context)?;
+                if left.dtype().get_pointer_inner().is_some() {
+                    self.offset_pointer(left, right, context)
+                } else {
+                    self.offset_pointer(right, left, context)
+                }
+            }
+            Expression::Member(member) => {
+                let ptr = if member.node.operator.node == MemberOperator::Direct {
+                    self.translate_lvalue(&member.node.expression.node, context)?
+                } else {
+                    self.translate_expr(&member.node.expression.node, context)?
+                };
+                let dtype = ptr.dtype();
+                let structure = dtype
+                    .get_pointer_inner()
+                    .ok_or_else(|| Self::expression_error("struct pointer required"))?;
+                let (offset, field) = structure
+                    .get_offset_struct_field(&member.node.identifier.node.name, self.structs)
+                    .ok_or_else(|| Self::expression_error("unknown struct member"))?;
+                context.insert_instruction(ir::Instruction::GetElementPtr {
+                    ptr,
+                    offset: ir::Operand::constant(ir::Constant::int(
+                        offset as u128,
+                        ir::Dtype::LONG,
+                    )),
+                    dtype: ir::Dtype::pointer(field),
+                })
             }
             _ => Err(IrgenErrorMessage::RequireLvalue {
                 message: "assignment or address operand".into(),
@@ -660,15 +737,9 @@ impl IrgenFunc<'_> {
             Expression::Constant(constant) => ir::Constant::try_from(&constant.node)
                 .map(ir::Operand::constant)
                 .map_err(|_| Self::expression_error("invalid constant")),
-            Expression::Identifier(_) => {
+            Expression::Identifier(_) | Expression::Member(_) => {
                 let ptr = self.translate_lvalue(expression, context)?;
-                if matches!(
-                    ptr.dtype().get_pointer_inner(),
-                    Some(ir::Dtype::Function { .. })
-                ) {
-                    return Ok(ptr);
-                }
-                context.insert_instruction(ir::Instruction::Load { ptr })
+                self.load_or_decay(ptr, context)
             }
             Expression::Comma(expressions) => {
                 let mut value = ir::Operand::constant(ir::Constant::unit());
@@ -789,6 +860,11 @@ impl IrgenFunc<'_> {
             Expression::BinaryOperator(binary) => {
                 let binary = &binary.node;
                 let op = binary.operator.node.clone();
+                if op == BinaryOperator::Index {
+                    let ptr = self.translate_lvalue(expression, context)?;
+                    return self.load_or_decay(ptr, context);
+                }
+
                 if matches!(op, BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr) {
                     let left = self.translate_expr(&binary.lhs.node, context)?;
                     let left = self.truth_value(left, context)?;
@@ -878,6 +954,28 @@ impl IrgenFunc<'_> {
                 }
                 let lhs = self.translate_expr(&binary.lhs.node, context)?;
                 let rhs = self.translate_expr(&binary.rhs.node, context)?;
+                if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus)
+                    && lhs.dtype().get_pointer_inner().is_some()
+                    && rhs.dtype().get_int_width().is_some()
+                {
+                    let rhs = if op == BinaryOperator::Minus {
+                        let dtype = rhs.dtype();
+                        context.insert_instruction(ir::Instruction::UnaryOp {
+                            op: UnaryOperator::Minus,
+                            operand: rhs,
+                            dtype,
+                        })?
+                    } else {
+                        rhs
+                    };
+                    return self.offset_pointer(lhs, rhs, context);
+                }
+                if op == BinaryOperator::Plus
+                    && rhs.dtype().get_pointer_inner().is_some()
+                    && lhs.dtype().get_int_width().is_some()
+                {
+                    return self.offset_pointer(rhs, lhs, context);
+                }
                 let dtype = Self::arithmetic_type(&lhs.dtype(), &rhs.dtype());
                 let lhs = self.cast_value(lhs, dtype.clone(), context)?;
                 let rhs = self.cast_value(rhs, dtype.clone(), context)?;
