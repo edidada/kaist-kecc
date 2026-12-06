@@ -9,7 +9,7 @@ use crate::utils::AssertSupported;
 
 peg::parser! {
     grammar ir_parse() for str {
-        rule whitespace() = quiet!{[' ' | '\n' | '\t']}
+        rule whitespace() = quiet!{[' ' | '\r' | '\n' | '\t']}
 
         rule _() = whitespace()*
 
@@ -160,8 +160,8 @@ peg::parser! {
             }
 
         rule allocation() -> (usize, Named<Dtype>)
-            = "%l" number:number() ":" dtype:dtype() ":" name:id() {
-                (number, Named::new(Some(name), dtype))
+            = "%l" number:number() ":" dtype:dtype() name:(":" name:id() { name })? {
+                (number, Named::new(name, dtype))
             }
 
         rule block() -> (BlockId, Block)
@@ -385,7 +385,7 @@ peg::parser! {
                 BlockExit::Return { value }
             }
         /
-            "unreachable" {
+            ("unreachable" / "<unreachable>" (_ ";" $([^'\n' | '\r']*))?) {
                 BlockExit::Unreachable
             }
 
