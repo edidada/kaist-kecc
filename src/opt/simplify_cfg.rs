@@ -103,7 +103,7 @@ impl Optimize<FunctionDefinition> for SimplifyCfgMerge {
         for (bid, block) in &code.blocks {
             let mut exit = block.exit.clone();
             exit.walk_jump_args(|arg| {
-                predecessors.entry(arg.bid).or_default().insert(*bid);
+                let _ = predecessors.entry(arg.bid).or_default().insert(*bid);
             });
         }
         let candidate = code.blocks.iter().find_map(|(bid, block)| {
@@ -129,10 +129,10 @@ impl Optimize<FunctionDefinition> for SimplifyCfgMerge {
         let offset = code.blocks[&bid].instructions.len();
         let mut replacements = HashMap::new();
         for (index, value) in arg.args.into_iter().enumerate() {
-            replacements.insert(RegisterId::arg(arg.bid, index), value);
+            let _ = replacements.insert(RegisterId::arg(arg.bid, index), value);
         }
         for (index, instruction) in successor.instructions.iter().enumerate() {
-            replacements.insert(
+            let _ = replacements.insert(
                 RegisterId::temp(arg.bid, index),
                 Operand::Register {
                     rid: RegisterId::temp(bid, offset + index),

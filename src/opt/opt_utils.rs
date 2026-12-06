@@ -7,7 +7,7 @@
 use crate::ir::*;
 
 /// Visit every operand, including branch arguments and return values.
-pub fn instruction_operands(instruction: &mut Instruction, mut f: impl FnMut(&mut Operand)) {
+pub(crate) fn instruction_operands(instruction: &mut Instruction, mut f: impl FnMut(&mut Operand)) {
     match instruction {
         Instruction::Nop => {}
         Instruction::Value { value } | Instruction::TypeCast { value, .. } => f(value),
@@ -34,7 +34,7 @@ pub fn instruction_operands(instruction: &mut Instruction, mut f: impl FnMut(&mu
     }
 }
 
-pub fn exit_operands(exit: &mut BlockExit, mut f: impl FnMut(&mut Operand)) {
+pub(crate) fn exit_operands(exit: &mut BlockExit, mut f: impl FnMut(&mut Operand)) {
     match exit {
         BlockExit::ConditionalJump { condition, .. } => f(condition),
         BlockExit::Switch { value, .. } | BlockExit::Return { value } => f(value),
@@ -47,7 +47,7 @@ pub fn exit_operands(exit: &mut BlockExit, mut f: impl FnMut(&mut Operand)) {
     });
 }
 
-pub fn block_operands(block: &mut Block, mut f: impl FnMut(&mut Operand)) {
+pub(crate) fn block_operands(block: &mut Block, mut f: impl FnMut(&mut Operand)) {
     for instruction in &mut block.instructions {
         instruction_operands(instruction, &mut f);
     }
