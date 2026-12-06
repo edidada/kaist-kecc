@@ -21,6 +21,10 @@ jobs:
           cargo test --locked --test asm_integer -- --nocapture 2>&1 | tee results/integer.log
       - run: cargo test --locked --test test_examples test_examples_asmgen_small -- --exact --nocapture 2>&1 | tee results/asm-small.log
         if: ${{ !cancelled() }}
+      - run: cargo test --locked --test test_examples test_examples_asmgen_large -- --exact --nocapture 2>&1 | tee results/asm-large.log
+        if: ${{ !cancelled() }}
+      - run: cargo test --locked --test test_examples test_examples_end_to_end -- --exact --nocapture 2>&1 | tee results/end-to-end.log
+        if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
