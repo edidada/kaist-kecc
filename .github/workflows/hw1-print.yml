@@ -1,0 +1,28 @@
+name: CS420 HW1 C AST printer
+on:
+  push:
+    branches: [edidada/cs420-labs]
+  workflow_dispatch:
+jobs:
+  printer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_MIN_STACK: 33554432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt
+      - run: rustfmt --edition 2024 --check src/c/write_c.rs
+      - run: |
+          mkdir -p results
+          cargo test --locked --test test_examples test_examples_write_c -- --exact --nocapture 2>&1 | tee results/original.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hw1-printer
+          path: results/
