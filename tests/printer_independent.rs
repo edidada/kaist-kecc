@@ -20,7 +20,7 @@ fn supported_syntax_roundtrip_and_native_result() {
         "int f(int x) { return x*2; } int main(void) { int (*p)(int)=f; return p(9); }",
         "int main(void) { int a[2][3]={{1,2,3},{4,5,6}}; return a[1][2]; }",
         "int main(void) { double x=0x1.8p+1; float y=2.5f; return (int)(x+y); }",
-        "int main(void) { return '\n' + sizeof(int) + _Alignof(int); }",
+        r"int main(void) { return '\n' + sizeof(int) + _Alignof(int); }",
         "int main(void) { int a=1,b=2; return (a=3,b+=a,a+b); }",
     ];
     for (index, source) in cases.iter().enumerate() {
