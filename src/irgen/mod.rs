@@ -820,6 +820,81 @@ impl IrgenFunc<'_> {
         }
     }
 
+    fn translate_local_decl(
+        &mut self,
+        declaration: &Declaration,
+        context: &mut Context,
+    ) -> Result<(), IrgenErrorMessage> {
+        let (base, _) = ir::Dtype::try_from_ast_declaration_specifiers(&declaration.specifiers)
+            .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+        for declarator in &declaration.declarators {
+            let name = name_of_declarator(&declarator.node.declarator.node);
+            let dtype = base
+                .clone()
+                .with_ast_declarator(&declarator.node.declarator.node)
+                .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                .deref()
+                .clone()
+                .resolve_typedefs(self.typedefs)
+                .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+            let local = self.insert_alloc(Named::new(Some(name.clone()), dtype.clone()));
+            let ptr = ir::Operand::register(local, ir::Dtype::pointer(dtype.clone()));
+            self.insert_symbol_table_entry(name, ptr.clone())?;
+            if let Some(initializer) = &declarator.node.initializer {
+                let Initializer::Expression(expression) = &initializer.node else {
+                    return Err(Self::expression_error("aggregate initializer pending"));
+                };
+                let value = self.translate_expr(&expression.node, context)?;
+                let value = self.cast_value(value, dtype, context)?;
+                let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn truth_value(
+        &mut self,
+        value: ir::Operand,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        let zero = ir::Constant::int(0, ir::Dtype::INT).typecast(value.dtype());
+        context.insert_instruction(ir::Instruction::BinOp {
+            op: BinaryOperator::NotEquals,
+            lhs: value,
+            rhs: ir::Operand::constant(zero),
+            dtype: ir::Dtype::BOOL,
+        })
+    }
+
+    fn finish_jump(&mut self, context: &mut Context, target: ir::BlockId, next: ir::BlockId) {
+        let completed = mem::replace(context, Context::new(next));
+        self.insert_block(
+            completed,
+            ir::BlockExit::Jump {
+                arg: ir::JumpArg::new(target, Vec::new()),
+            },
+        );
+    }
+
+    fn finish_branch(
+        &mut self,
+        context: &mut Context,
+        condition: ir::Operand,
+        yes: ir::BlockId,
+        no: ir::BlockId,
+        next: ir::BlockId,
+    ) {
+        let completed = mem::replace(context, Context::new(next));
+        self.insert_block(
+            completed,
+            ir::BlockExit::ConditionalJump {
+                condition,
+                arg_then: ir::JumpArg::new(yes, Vec::new()),
+                arg_else: ir::JumpArg::new(no, Vec::new()),
+            },
+        );
+    }
+
     /// Transalte a C statement `stmt` under the current block `context`, with `continue` block
     /// `bid_continue` and break block `bid_break`.
     fn translate_stmt(
@@ -839,52 +914,7 @@ impl IrgenFunc<'_> {
                                 .translate_stmt(&statement.node, context, bid_continue, bid_break)
                                 .map_err(|error| error.message)?,
                             BlockItem::Declaration(declaration) => {
-                                let (base, _) = ir::Dtype::try_from_ast_declaration_specifiers(
-                                    &declaration.node.specifiers,
-                                )
-                                .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype {
-                                    dtype_error,
-                                })?;
-                                for declarator in &declaration.node.declarators {
-                                    let name = name_of_declarator(&declarator.node.declarator.node);
-                                    let dtype = base
-                                        .clone()
-                                        .with_ast_declarator(&declarator.node.declarator.node)
-                                        .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype {
-                                            dtype_error,
-                                        })?
-                                        .deref()
-                                        .clone()
-                                        .resolve_typedefs(self.typedefs)
-                                        .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype {
-                                            dtype_error,
-                                        })?;
-                                    let local = self.insert_alloc(Named::new(
-                                        Some(name.clone()),
-                                        dtype.clone(),
-                                    ));
-                                    let ptr = ir::Operand::register(
-                                        local,
-                                        ir::Dtype::pointer(dtype.clone()),
-                                    );
-                                    self.insert_symbol_table_entry(name, ptr.clone())?;
-                                    if let Some(initializer) = &declarator.node.initializer {
-                                        let Initializer::Expression(expression) = &initializer.node
-                                        else {
-                                            return Err(Self::expression_error(
-                                                "aggregate initializer pending",
-                                            ));
-                                        };
-                                        let value =
-                                            self.translate_expr(&expression.node, context)?;
-                                        let value = self.cast_value(value, dtype, context)?;
-                                        let _stored =
-                                            context.insert_instruction(ir::Instruction::Store {
-                                                ptr,
-                                                value,
-                                            })?;
-                                    }
-                                }
+                                self.translate_local_decl(&declaration.node, context)?
                             }
                             _ => return Err(Self::expression_error("unsupported block item")),
                         }
@@ -895,6 +925,113 @@ impl IrgenFunc<'_> {
                     if let Some(expression) = expression {
                         let _value = self.translate_expr(&expression.node, context)?;
                     }
+                }
+                Statement::If(statement) => {
+                    let condition = self.translate_expr(&statement.node.condition.node, context)?;
+                    let condition = self.truth_value(condition, context)?;
+                    let yes = self.alloc_bid();
+                    let no = self.alloc_bid();
+                    let merge = self.alloc_bid();
+                    self.finish_branch(context, condition, yes, no, yes);
+                    self.translate_stmt(
+                        &statement.node.then_statement.node,
+                        context,
+                        bid_continue,
+                        bid_break,
+                    )
+                    .map_err(|error| error.message)?;
+                    self.finish_jump(context, merge, no);
+                    if let Some(otherwise) = &statement.node.else_statement {
+                        self.translate_stmt(&otherwise.node, context, bid_continue, bid_break)
+                            .map_err(|error| error.message)?;
+                    }
+                    self.finish_jump(context, merge, merge);
+                }
+                Statement::While(statement) => {
+                    let test = self.alloc_bid();
+                    let body = self.alloc_bid();
+                    let after = self.alloc_bid();
+                    self.finish_jump(context, test, test);
+                    let condition =
+                        self.translate_expr(&statement.node.expression.node, context)?;
+                    let condition = self.truth_value(condition, context)?;
+                    self.finish_branch(context, condition, body, after, body);
+                    self.translate_stmt(
+                        &statement.node.statement.node,
+                        context,
+                        Some(test),
+                        Some(after),
+                    )
+                    .map_err(|error| error.message)?;
+                    self.finish_jump(context, test, after);
+                }
+                Statement::DoWhile(statement) => {
+                    let body = self.alloc_bid();
+                    let test = self.alloc_bid();
+                    let after = self.alloc_bid();
+                    self.finish_jump(context, body, body);
+                    self.translate_stmt(
+                        &statement.node.statement.node,
+                        context,
+                        Some(test),
+                        Some(after),
+                    )
+                    .map_err(|error| error.message)?;
+                    self.finish_jump(context, test, test);
+                    let condition =
+                        self.translate_expr(&statement.node.expression.node, context)?;
+                    let condition = self.truth_value(condition, context)?;
+                    self.finish_branch(context, condition, body, after, after);
+                }
+                Statement::For(statement) => {
+                    self.enter_scope();
+                    match &statement.node.initializer.node {
+                        ForInitializer::Empty => (),
+                        ForInitializer::Expression(expression) => {
+                            let _value = self.translate_expr(&expression.node, context)?;
+                        }
+                        ForInitializer::Declaration(declaration) => {
+                            self.translate_local_decl(&declaration.node, context)?
+                        }
+                        _ => return Err(Self::expression_error("unsupported for initializer")),
+                    }
+                    let test = self.alloc_bid();
+                    let body = self.alloc_bid();
+                    let step = self.alloc_bid();
+                    let after = self.alloc_bid();
+                    self.finish_jump(context, test, test);
+                    if let Some(condition) = &statement.node.condition {
+                        let condition = self.translate_expr(&condition.node, context)?;
+                        let condition = self.truth_value(condition, context)?;
+                        self.finish_branch(context, condition, body, after, body);
+                    } else {
+                        self.finish_jump(context, body, body);
+                    }
+                    self.translate_stmt(
+                        &statement.node.statement.node,
+                        context,
+                        Some(step),
+                        Some(after),
+                    )
+                    .map_err(|error| error.message)?;
+                    self.finish_jump(context, step, step);
+                    if let Some(expression) = &statement.node.step {
+                        let _value = self.translate_expr(&expression.node, context)?;
+                    }
+                    self.finish_jump(context, test, after);
+                    self.exit_scope();
+                }
+                Statement::Continue | Statement::Break => {
+                    let target = if matches!(stmt, Statement::Continue) {
+                        bid_continue
+                    } else {
+                        bid_break
+                    }
+                    .ok_or_else(|| {
+                        Self::expression_error("break/continue outside loop or switch")
+                    })?;
+                    let next = self.alloc_bid();
+                    self.finish_jump(context, target, next);
                 }
                 Statement::Return(expression) => {
                     let value = if let Some(expression) = expression {
