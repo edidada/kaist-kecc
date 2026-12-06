@@ -158,44 +158,65 @@ impl Optimize<FunctionDefinition> for SimplifyCfgMerge {
 
 impl Optimize<FunctionDefinition> for SimplifyCfgEmpty {
     fn optimize(&mut self, code: &mut FunctionDefinition) -> bool {
-        // Redirect a single forwarding block per iteration. Retain the entry block,
-        // whose arguments are supplied by the caller rather than a CFG edge.
-        let candidate = code.blocks.iter().find_map(|(bid, block)| {
-            if *bid == code.bid_init || !block.instructions.is_empty() {
-                return None;
-            }
-            let BlockExit::Jump { arg } = &block.exit else {
-                return None;
-            };
-            if arg.bid == *bid {
-                return None;
-            }
-            Some((*bid, arg.clone()))
-        });
-        let Some((bid, target)) = candidate else {
-            return false;
-        };
-        for block in code.blocks.values_mut() {
-            block.exit.walk_jump_args(|incoming| {
-                if incoming.bid != bid {
-                    return;
-                }
-                let mut outgoing = target.clone();
-                for operand in &mut outgoing.args {
-                    if let Operand::Register {
-                        rid: RegisterId::Arg { bid: owner, aid },
-                        ..
-                    } = operand
-                    {
-                        if *owner == bid {
-                            *operand = incoming.args[*aid].clone();
+        let snapshot = code.blocks.clone();
+        let mut changed = false;
+        for (bid, block) in &mut code.blocks {
+            if let BlockExit::Jump { arg } = &block.exit {
+                if arg.bid != *bid {
+                    if let Some(target) = snapshot.get(&arg.bid) {
+                        if target.instructions.is_empty() {
+                            let mut exit = target.exit.clone();
+                            exit_operands(&mut exit, |operand| {
+                                if let Operand::Register {
+                                    rid: RegisterId::Arg { bid, aid },
+                                    ..
+                                } = operand
+                                {
+                                    if *bid == arg.bid {
+                                        *operand = arg.args[*aid].clone();
+                                    }
+                                }
+                            });
+                            if exit != block.exit {
+                                block.exit = exit;
+                                changed = true;
+                            }
                         }
                     }
                 }
-                *incoming = outgoing;
-            });
+            } else {
+                block.exit.walk_jump_args(|incoming| {
+                    let Some(target) = snapshot.get(&incoming.bid) else {
+                        return;
+                    };
+                    if !target.instructions.is_empty() {
+                        return;
+                    }
+                    let BlockExit::Jump { arg } = &target.exit else {
+                        return;
+                    };
+                    if arg.bid == incoming.bid {
+                        return;
+                    }
+                    let mut outgoing = arg.clone();
+                    for operand in &mut outgoing.args {
+                        if let Operand::Register {
+                            rid: RegisterId::Arg { bid, aid },
+                            ..
+                        } = operand
+                        {
+                            if *bid == incoming.bid {
+                                *operand = incoming.args[*aid].clone();
+                            }
+                        }
+                    }
+                    if *incoming != outgoing {
+                        *incoming = outgoing;
+                        changed = true;
+                    }
+                });
+            }
         }
-        code.blocks.remove(&bid);
-        true
+        changed
     }
 }
