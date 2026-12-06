@@ -165,6 +165,7 @@ struct FunctionEmitter<'a> {
     slots: HashMap<ir::RegisterId, usize>,
     locals: Vec<usize>,
     scratch: usize,
+    undefined: usize,
     frame: usize,
     edge: usize,
     blocks: Vec<asm::Block>,
@@ -237,7 +238,9 @@ impl<'a> FunctionEmitter<'a> {
             .into_iter()
             .max()
             .unwrap_or(8);
-        offset += phi_count.max(maximum);
+        offset += phi_count;
+        let undefined = offset;
+        offset += maximum;
         let frame = (offset + 16).div_ceil(16) * 16;
         Ok(Self {
             name,
@@ -247,6 +250,7 @@ impl<'a> FunctionEmitter<'a> {
             slots,
             locals,
             scratch,
+            undefined,
             frame,
             edge: 0,
             blocks: Vec::new(),
@@ -260,7 +264,7 @@ impl<'a> FunctionEmitter<'a> {
             match operand {
                 ir::Operand::Register { rid, .. } => address(out, rd, self.slots[rid]),
                 ir::Operand::Constant(ir::Constant::Undef { dtype }) => {
-                    address(out, rd, self.scratch);
+                    address(out, rd, self.undefined);
                     let size = dtype.size_align_of(self.structs).map_err(|_| ())?.0;
                     for offset in 0..size {
                         out.push(A::SType {
