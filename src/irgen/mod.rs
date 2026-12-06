@@ -748,9 +748,119 @@ impl IrgenFunc<'_> {
                     dtype,
                 })
             }
+            Expression::Conditional(choice) => {
+                let condition = self.translate_expr(&choice.node.condition.node, context)?;
+                let condition = self.truth_value(condition, context)?;
+                let yes = self.alloc_bid();
+                let no = self.alloc_bid();
+                let merge = self.alloc_bid();
+                self.finish_branch(context, condition, yes, no, yes);
+                let first = self.translate_expr(&choice.node.then_expression.node, context)?;
+                let first_context = mem::replace(context, Context::new(no));
+                let second = self.translate_expr(&choice.node.else_expression.node, context)?;
+                let dtype = if first.dtype().get_pointer_inner().is_some() {
+                    first.dtype()
+                } else {
+                    Self::arithmetic_type(&first.dtype(), &second.dtype())
+                };
+                let local_name = self.alloc_tempid();
+                let local = self.insert_alloc(Named::new(Some(local_name), dtype.clone()));
+                let ptr = ir::Operand::register(local, ir::Dtype::pointer(dtype.clone()));
+                let second = self.cast_value(second, dtype.clone(), context)?;
+                let _stored = context.insert_instruction(ir::Instruction::Store {
+                    ptr: ptr.clone(),
+                    value: second,
+                })?;
+                let second_context = mem::replace(context, first_context);
+                let first = self.cast_value(first, dtype, context)?;
+                let _stored = context.insert_instruction(ir::Instruction::Store {
+                    ptr: ptr.clone(),
+                    value: first,
+                })?;
+                self.finish_jump(context, merge, merge);
+                self.insert_block(
+                    second_context,
+                    ir::BlockExit::Jump {
+                        arg: ir::JumpArg::new(merge, Vec::new()),
+                    },
+                );
+                context.insert_instruction(ir::Instruction::Load { ptr })
+            }
             Expression::BinaryOperator(binary) => {
                 let binary = &binary.node;
                 let op = binary.operator.node.clone();
+                if matches!(op, BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr) {
+                    let left = self.translate_expr(&binary.lhs.node, context)?;
+                    let left = self.truth_value(left, context)?;
+                    let evaluate = self.alloc_bid();
+                    let skip = self.alloc_bid();
+                    let merge = self.alloc_bid();
+                    let local_name = self.alloc_tempid();
+                    let local = self.insert_alloc(Named::new(Some(local_name), ir::Dtype::BOOL));
+                    let ptr = ir::Operand::register(local, ir::Dtype::pointer(ir::Dtype::BOOL));
+                    let is_and = op == BinaryOperator::LogicalAnd;
+                    self.finish_branch(
+                        context,
+                        left,
+                        if is_and { evaluate } else { skip },
+                        if is_and { skip } else { evaluate },
+                        evaluate,
+                    );
+                    let right = self.translate_expr(&binary.rhs.node, context)?;
+                    let right = self.truth_value(right, context)?;
+                    let _stored = context.insert_instruction(ir::Instruction::Store {
+                        ptr: ptr.clone(),
+                        value: right,
+                    })?;
+                    self.finish_jump(context, merge, skip);
+                    let value = ir::Operand::constant(ir::Constant::int(
+                        u128::from(!is_and),
+                        ir::Dtype::BOOL,
+                    ));
+                    let _stored = context.insert_instruction(ir::Instruction::Store {
+                        ptr: ptr.clone(),
+                        value,
+                    })?;
+                    self.finish_jump(context, merge, merge);
+                    let value = context.insert_instruction(ir::Instruction::Load { ptr })?;
+                    return self.cast_value(value, ir::Dtype::INT, context);
+                }
+                let compound = match op {
+                    BinaryOperator::AssignMultiply => Some(BinaryOperator::Multiply),
+                    BinaryOperator::AssignDivide => Some(BinaryOperator::Divide),
+                    BinaryOperator::AssignModulo => Some(BinaryOperator::Modulo),
+                    BinaryOperator::AssignPlus => Some(BinaryOperator::Plus),
+                    BinaryOperator::AssignMinus => Some(BinaryOperator::Minus),
+                    BinaryOperator::AssignShiftLeft => Some(BinaryOperator::ShiftLeft),
+                    BinaryOperator::AssignShiftRight => Some(BinaryOperator::ShiftRight),
+                    BinaryOperator::AssignBitwiseAnd => Some(BinaryOperator::BitwiseAnd),
+                    BinaryOperator::AssignBitwiseOr => Some(BinaryOperator::BitwiseOr),
+                    BinaryOperator::AssignBitwiseXor => Some(BinaryOperator::BitwiseXor),
+                    _ => None,
+                };
+                if let Some(operation) = compound {
+                    let ptr = self.translate_lvalue(&binary.lhs.node, context)?;
+                    let left =
+                        context.insert_instruction(ir::Instruction::Load { ptr: ptr.clone() })?;
+                    let right = self.translate_expr(&binary.rhs.node, context)?;
+                    let dtype = Self::arithmetic_type(&left.dtype(), &right.dtype());
+                    let original = left.dtype();
+                    let lhs = self.cast_value(left, dtype.clone(), context)?;
+                    let rhs = self.cast_value(right, dtype.clone(), context)?;
+                    let value = context.insert_instruction(ir::Instruction::BinOp {
+                        op: operation,
+                        lhs,
+                        rhs,
+                        dtype,
+                    })?;
+                    let value = self.cast_value(value, original, context)?;
+                    let _stored = context.insert_instruction(ir::Instruction::Store {
+                        ptr,
+                        value: value.clone(),
+                    })?;
+                    return Ok(value);
+                }
+
                 if op == BinaryOperator::Assign {
                     let ptr = self.translate_lvalue(&binary.lhs.node, context)?;
                     let value = self.translate_expr(&binary.rhs.node, context)?;
