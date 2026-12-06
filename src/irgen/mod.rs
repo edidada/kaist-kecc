@@ -682,7 +682,22 @@ impl IrgenFunc<'_> {
             }
             Expression::Member(member) => {
                 let ptr = if member.node.operator.node == MemberOperator::Direct {
-                    self.translate_lvalue(&member.node.expression.node, context)?
+                    match self.translate_lvalue(&member.node.expression.node, context) {
+                        Ok(pointer) => pointer,
+                        Err(_) => {
+                            let value =
+                                self.translate_expr(&member.node.expression.node, context)?;
+                            let dtype = value.dtype();
+                            let name = self.alloc_tempid();
+                            let local = self.insert_alloc(Named::new(Some(name), dtype.clone()));
+                            let pointer = ir::Operand::register(local, ir::Dtype::pointer(dtype));
+                            let _stored = context.insert_instruction(ir::Instruction::Store {
+                                ptr: pointer.clone(),
+                                value,
+                            })?;
+                            pointer
+                        }
+                    }
                 } else {
                     self.translate_expr(&member.node.expression.node, context)?
                 };
@@ -869,6 +884,17 @@ impl IrgenFunc<'_> {
                     );
                 }
                 let operand = self.translate_expr(&unary.operand.node, context)?;
+                if *op == UnaryOperator::Complement {
+                    let dtype = Self::arithmetic_type(&operand.dtype(), &ir::Dtype::INT);
+                    let operand = self.cast_value(operand, dtype.clone(), context)?;
+                    let mask = ir::Operand::constant(ir::Constant::int(u128::MAX, dtype.clone()));
+                    return context.insert_instruction(ir::Instruction::BinOp {
+                        op: BinaryOperator::BitwiseXor,
+                        lhs: operand,
+                        rhs: mask,
+                        dtype,
+                    });
+                }
                 let dtype = if *op == UnaryOperator::Negate {
                     ir::Dtype::BOOL
                 } else {
