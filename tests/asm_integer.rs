@@ -17,3 +17,11 @@ fn integer_control_flow_and_parallel_copies() {
         kecc::test_asmgen(Path::new(&format!("examples/opt/{name}.ir")));
     }
 }
+
+#[test]
+fn floating_calls_conversions_and_global_storage() {
+    for name in ["minus_constant", "float", "float2", "array5"] {
+        println!("floating/global assembly: {name}");
+        kecc::test_asmgen(Path::new(&format!("examples/opt/{name}.ir")));
+    }
+}

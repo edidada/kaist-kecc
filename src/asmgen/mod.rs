@@ -638,6 +638,65 @@ impl<'a> FunctionEmitter<'a> {
     }
 }
 
+fn initializer_bytes(
+    value: &ir::Value,
+    dtype: &ir::Dtype,
+    structs: &HashMap<String, Option<ir::Dtype>>,
+    bytes: &mut [u8],
+) -> Result<(), ()> {
+    match value {
+        ir::Value::Int { value, .. } => {
+            let raw = value.to_le_bytes();
+            bytes.copy_from_slice(&raw[..bytes.len()]);
+        }
+        ir::Value::Float { value, width } => {
+            if *width == 32 {
+                bytes.copy_from_slice(&(value.into_inner() as f32).to_bits().to_le_bytes());
+            } else {
+                bytes.copy_from_slice(&value.into_inner().to_bits().to_le_bytes());
+            }
+        }
+        ir::Value::Array {
+            inner_dtype,
+            values,
+        } => {
+            let stride = inner_dtype.size_align_of(structs).map_err(|_| ())?.0;
+            for (index, value) in values.iter().enumerate() {
+                initializer_bytes(
+                    value,
+                    inner_dtype,
+                    structs,
+                    &mut bytes[index * stride..(index + 1) * stride],
+                )?;
+            }
+        }
+        ir::Value::Struct { name, fields } => {
+            let definition = structs.get(name).and_then(Option::as_ref).ok_or(())?;
+            let types = definition
+                .get_struct_fields()
+                .and_then(Option::as_ref)
+                .ok_or(())?;
+            let (_, _, offsets) = definition
+                .get_struct_size_align_offsets()
+                .and_then(Option::as_ref)
+                .ok_or(())?;
+            for ((field, dtype), offset) in fields.iter().zip(types).zip(offsets) {
+                let size = dtype.size_align_of(structs).map_err(|_| ())?.0;
+                initializer_bytes(field, dtype, structs, &mut bytes[*offset..*offset + size])?;
+            }
+        }
+        ir::Value::Pointer {
+            bid: None, offset, ..
+        } => {
+            bytes.copy_from_slice(&(*offset as u64).to_le_bytes());
+        }
+        ir::Value::Unit | ir::Value::Undef { .. } => bytes.fill(0),
+        _ => return Err(()),
+    }
+    let _dtype = dtype;
+    Ok(())
+}
+
 impl Translate<ir::TranslationUnit> for Asmgen {
     type Target = asm::Asm;
     type Error = ();
@@ -666,22 +725,9 @@ impl Translate<ir::TranslationUnit> for Asmgen {
                     let directives = if let Some(initializer) = initializer {
                         let value =
                             ir::Value::try_from_initializer(initializer, dtype, &source.structs)?;
-                        match value {
-                            ir::Value::Int { value, .. } => (0..size)
-                                .map(|index| asm::Directive::Byte((value >> (index * 8)) as u8))
-                                .collect(),
-                            ir::Value::Float { value, width } => {
-                                let bits = if width == 32 {
-                                    (value.into_inner() as f32).to_bits() as u64
-                                } else {
-                                    value.into_inner().to_bits()
-                                };
-                                (0..size)
-                                    .map(|index| asm::Directive::Byte((bits >> (index * 8)) as u8))
-                                    .collect()
-                            }
-                            _ => return Err(()),
-                        }
+                        let mut bytes = vec![0; size];
+                        initializer_bytes(&value, dtype, &source.structs, &mut bytes)?;
+                        bytes.into_iter().map(asm::Directive::Byte).collect()
                     } else {
                         vec![asm::Directive::Zero(size)]
                     };
