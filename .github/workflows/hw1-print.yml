@@ -17,10 +17,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
           components: rustfmt
-      - run: rustfmt --edition 2024 --check src/c/write_c.rs
+      - run: rustfmt --edition 2024 --check src/c/write_c.rs tests/printer_independent.rs
       - run: |
           mkdir -p results
           cargo test --locked --test test_examples test_examples_write_c -- --exact --nocapture 2>&1 | tee results/original.log
+      - run: cargo test --locked --test printer_independent -- --nocapture 2>&1 | tee results/independent.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
