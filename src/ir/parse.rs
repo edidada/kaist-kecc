@@ -389,6 +389,9 @@ peg::parser! {
                 BlockExit::Unreachable
             }
 
+        rule integer_constant() -> u128
+            = n:$(['0'..='9']+) {? n.parse().map_err(|_| "128-bit integer") }
+
         rule constant() -> Constant =
             f:float_number() {
                 Constant::float(f, Dtype::float(64)) // TODO: the right dtype
@@ -398,12 +401,12 @@ peg::parser! {
                 Constant::minus(Constant::float(f, Dtype::float(64))) // TODO: the right dtype
             }
         /
-            n:number() {
-                Constant::int(n as _, Dtype::int(128)) // TODO: the right dtype
+            n:integer_constant() {
+                Constant::int(n, Dtype::int(128)) // TODO: the right dtype
             }
         /
-            "-" n:number() {
-                Constant::minus(Constant::int(n as _, Dtype::int(128))) // TODO: the right dtype
+            "-" n:integer_constant() {
+                Constant::minus(Constant::int(n, Dtype::int(128))) // TODO: the right dtype
             }
         /
             "undef" {
