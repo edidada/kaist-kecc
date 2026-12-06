@@ -733,12 +733,16 @@ impl IrgenFunc<'_> {
         }
         let left_width = lhs.get_int_width().unwrap_or(32).max(32);
         let right_width = rhs.get_int_width().unwrap_or(32).max(32);
+        let left_signed =
+            lhs.get_int_width().is_some_and(|width| width < 32) || lhs.is_int_signed();
+        let right_signed =
+            rhs.get_int_width().is_some_and(|width| width < 32) || rhs.is_int_signed();
         let signed = if left_width == right_width {
-            lhs.is_int_signed() && rhs.is_int_signed()
+            left_signed && right_signed
         } else if left_width > right_width {
-            lhs.is_int_signed()
+            left_signed
         } else {
-            rhs.is_int_signed()
+            right_signed
         };
         ir::Dtype::int(left_width.max(right_width)).set_signed(signed)
     }
