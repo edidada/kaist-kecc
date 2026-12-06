@@ -25,6 +25,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test --locked --test test_examples test_examples_end_to_end -- --exact --nocapture 2>&1 | tee results/end-to-end.log
         if: ${{ !cancelled() }}
+      - run: cargo test --locked --test asm_independent -- --nocapture 2>&1 | tee results/independent.log
+        if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
