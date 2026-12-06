@@ -912,6 +912,7 @@ impl IrgenFunc<'_> {
                     });
                 }
                 if *op == UnaryOperator::Negate {
+                    let operand = self.truth_value(operand, context)?;
                     let value = context.insert_instruction(ir::Instruction::UnaryOp {
                         op: op.clone(),
                         operand,
