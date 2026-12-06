@@ -4,6 +4,27 @@ on:
     branches: [edidada/cs420-hw4-asm]
   workflow_dispatch:
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt, clippy
+      - run: |
+          mkdir -p results
+          cargo fmt --all -- --check 2>&1 | tee results/fmt.log
+      - run: cargo clippy --locked 2>&1 | tee results/clippy.log
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hw4-lint
+          path: results/
   asm:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -28,6 +49,8 @@ jobs:
       - run: cargo test --locked --test asm_independent -- --nocapture 2>&1 | tee results/independent.log
         if: ${{ !cancelled() }}
       - run: cargo test --locked --test asm_external -- --nocapture 2>&1 | tee results/external.log
+        if: ${{ !cancelled() }}
+      - run: cargo test --locked --release test_examples_asmgen -- --nocapture 2>&1 | tee results/release-asm.log
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
         if: always()
