@@ -113,23 +113,45 @@ fn normalize(out: &mut Vec<A>, rd: R, dtype: &ir::Dtype) {
 }
 
 fn copy_bytes(out: &mut Vec<A>, destination: R, source: R, size: usize) {
-    for offset in 0..size {
-        immediate(
-            out,
-            Imm::Load {
-                data_size: S::Byte,
-                is_signed: false,
-            },
-            R::T2,
-            source,
-            offset,
-        );
-        out.push(A::SType {
-            instr: asm::SType::Store(S::Byte),
-            rs1: destination,
-            rs2: R::T2,
-            imm: asm::Immediate::Value(offset as u64),
-        });
+    // Every memory operand stays within the signed 12-bit immediate range.
+    // Keep source/destination unchanged so a copy cannot invalidate later uses.
+    for base in (0..size).step_by(2048) {
+        li(out, R::T4, base as u64);
+        binary(out, Op::Add(S::Double), R::T4, source, R::T4);
+        li(out, R::T5, base as u64);
+        binary(out, Op::Add(S::Double), R::T5, destination, R::T5);
+        for offset in 0..(size - base).min(2048) {
+            immediate(
+                out,
+                Imm::Load {
+                    data_size: S::Byte,
+                    is_signed: false,
+                },
+                R::T2,
+                R::T4,
+                offset,
+            );
+            out.push(A::SType {
+                instr: asm::SType::Store(S::Byte),
+                rs1: R::T5,
+                rs2: R::T2,
+                imm: asm::Immediate::Value(offset as u64),
+            });
+        }
+    }
+}
+fn zero_bytes(out: &mut Vec<A>, destination: R, size: usize) {
+    for base in (0..size).step_by(2048) {
+        li(out, R::T5, base as u64);
+        binary(out, Op::Add(S::Double), R::T5, destination, R::T5);
+        for offset in 0..(size - base).min(2048) {
+            out.push(A::SType {
+                instr: asm::SType::Store(S::Byte),
+                rs1: R::T5,
+                rs2: R::Zero,
+                imm: asm::Immediate::Value(offset as u64),
+            });
+        }
     }
 }
 fn span(dtype: &ir::Dtype, structs: &HashMap<String, Option<ir::Dtype>>) -> Result<usize, ()> {
@@ -266,14 +288,7 @@ impl<'a> FunctionEmitter<'a> {
                 ir::Operand::Constant(ir::Constant::Undef { dtype }) => {
                     address(out, rd, self.undefined);
                     let size = dtype.size_align_of(self.structs).map_err(|_| ())?.0;
-                    for offset in 0..size {
-                        out.push(A::SType {
-                            instr: asm::SType::Store(S::Byte),
-                            rs1: rd,
-                            rs2: R::Zero,
-                            imm: asm::Immediate::Value(offset as u64),
-                        });
-                    }
+                    zero_bytes(out, rd, size);
                 }
                 _ => return Err(()),
             }

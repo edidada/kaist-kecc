@@ -31,6 +31,10 @@ fn source_level_abi_and_aggregate_regressions() {
             "int main(void) { double x=0.5; double y=-0.25; return (int)(x+y)+((x!=0.0)?7:3)+((y<0.0)?11:0); }",
         ),
         (
+            "huge_aggregate",
+            "struct Huge { int x[600]; }; struct Huge step(struct Huge p) { p.x[599]=p.x[599]+7; return p; } int main(void) { struct Huge a; a.x[0]=11; a.x[599]=19; struct Huge b=step(a); return a.x[599]+b.x[599]+b.x[0]; }",
+        ),
+        (
             "recursion",
             "int f(int n) { if(n<2) return 1; return n*f(n-1); } int main(void) { return f(5); }",
         ),
