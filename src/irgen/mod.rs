@@ -911,17 +911,31 @@ impl IrgenFunc<'_> {
                         dtype,
                     });
                 }
-                let dtype = if *op == UnaryOperator::Negate {
-                    ir::Dtype::BOOL
+                if *op == UnaryOperator::Negate {
+                    let value = context.insert_instruction(ir::Instruction::UnaryOp {
+                        op: op.clone(),
+                        operand,
+                        dtype: ir::Dtype::BOOL,
+                    })?;
+                    return self.cast_value(value, ir::Dtype::INT, context);
+                }
+                let dtype = if operand
+                    .dtype()
+                    .get_int_width()
+                    .is_some_and(|width| width < 32)
+                {
+                    ir::Dtype::INT
                 } else {
                     operand.dtype()
                 };
+                let operand = self.cast_value(operand, dtype.clone(), context)?;
                 context.insert_instruction(ir::Instruction::UnaryOp {
                     op: op.clone(),
                     operand,
                     dtype,
                 })
             }
+
             Expression::Conditional(choice) => {
                 let condition = self.translate_expr(&choice.node.condition.node, context)?;
                 let condition = self.truth_value(condition, context)?;
@@ -1095,12 +1109,18 @@ impl IrgenFunc<'_> {
                 } else {
                     dtype
                 };
-                context.insert_instruction(ir::Instruction::BinOp {
+                let comparison = result == ir::Dtype::BOOL;
+                let value = context.insert_instruction(ir::Instruction::BinOp {
                     op,
                     lhs,
                     rhs,
                     dtype: result,
-                })
+                })?;
+                if comparison {
+                    self.cast_value(value, ir::Dtype::INT, context)
+                } else {
+                    Ok(value)
+                }
             }
             Expression::Call(call) => {
                 let callee = self.translate_expr(&call.node.callee.node, context)?;
