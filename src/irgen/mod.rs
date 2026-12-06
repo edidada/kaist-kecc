@@ -1368,6 +1368,52 @@ impl IrgenFunc<'_> {
                     self.finish_jump(context, test, after);
                     self.exit_scope();
                 }
+                Statement::Switch(statement) => {
+                    let value = self.translate_expr(&statement.node.expression.node, context)?;
+                    let after = self.alloc_bid();
+                    let Statement::Compound(items) = &statement.node.statement.node else {
+                        return Err(Self::expression_error("switch requires compound body"));
+                    };
+                    let mut arms = Vec::new();
+                    let mut cases = Vec::new();
+                    let mut default = ir::JumpArg::new(after, Vec::new());
+                    for item in items {
+                        let BlockItem::Statement(label) = &item.node else {
+                            return Err(Self::expression_error("switch requires case labels"));
+                        };
+                        let Statement::Labeled(label) = &label.node else {
+                            return Err(Self::expression_error("switch requires case labels"));
+                        };
+                        let bid = self.alloc_bid();
+                        match &label.node.label.node {
+                            Label::Case(expression) => {
+                                let constant = ir::Constant::try_from(&expression.node)
+                                    .map_err(|_| Self::expression_error("nonconstant switch case"))?
+                                    .typecast(value.dtype());
+                                cases.push((constant, ir::JumpArg::new(bid, Vec::new())));
+                            }
+                            Label::Default => default = ir::JumpArg::new(bid, Vec::new()),
+                            _ => return Err(Self::expression_error("unsupported switch label")),
+                        }
+                        arms.push((bid, &label.node.statement.node));
+                    }
+                    let first = arms.first().map_or(after, |(bid, _)| *bid);
+                    let completed = mem::replace(context, Context::new(first));
+                    self.insert_block(
+                        completed,
+                        ir::BlockExit::Switch {
+                            value,
+                            default,
+                            cases,
+                        },
+                    );
+                    for (index, (_, body)) in arms.iter().enumerate() {
+                        self.translate_stmt(body, context, bid_continue, Some(after))
+                            .map_err(|error| error.message)?;
+                        let next = arms.get(index + 1).map_or(after, |(bid, _)| *bid);
+                        self.finish_jump(context, after, next);
+                    }
+                }
                 Statement::Continue | Statement::Break => {
                     let target = if matches!(stmt, Statement::Continue) {
                         bid_continue
