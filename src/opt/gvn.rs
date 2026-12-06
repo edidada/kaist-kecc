@@ -43,6 +43,32 @@ struct AvailableValues {
 }
 
 impl AvailableValues {
+    fn existing_value(
+        &self,
+        bid: BlockId,
+        expression: usize,
+        seen: &mut HashSet<BlockId>,
+    ) -> Option<Operand> {
+        if let Some(value) = self.generated.get(&(bid, expression)) {
+            return Some(value.clone());
+        }
+        if !seen.insert(bid) {
+            return None;
+        }
+        let mut result = None;
+        for pred in &self.predecessors[&bid] {
+            let value = self.existing_value(*pred, expression, &mut seen.clone())?;
+            if let Some(previous) = &result {
+                if *previous != value {
+                    return None;
+                }
+            } else {
+                result = Some(value);
+            }
+        }
+        result
+    }
+
     fn can_materialize(
         &self,
         bid: BlockId,
@@ -54,10 +80,13 @@ impl AvailableValues {
         }
         let predecessors = &self.predecessors[&bid];
         if predecessors.len() > 1 && !self.generated.contains_key(&(bid, expression)) {
-            return false;
+            return self
+                .existing_value(bid, expression, &mut HashSet::new())
+                .is_some();
         }
         predecessors.iter().all(|pred| {
-            self.generated.contains_key(&(*pred, expression))
+            self.existing_value(*pred, expression, &mut HashSet::new())
+                .is_some()
                 || self.can_materialize(*pred, expression, &mut seen.clone())
         })
     }
