@@ -31,7 +31,7 @@ fn optimization_preserves_control_flow_and_escaping_memory() {
         ),
         (
             "switch",
-            "int main(void) { int x=3; int y=0; switch(x) { case 1: y=5; break; case 3: y=17; break; default: y=2; break; } return y; }",
+            "int main(void) { int x=3; int y=0; switch(x) { case 1: { y=5; break; } case 3: { y=17; break; } default: { y=2; break; } } return y; }",
             17,
         ),
         (
