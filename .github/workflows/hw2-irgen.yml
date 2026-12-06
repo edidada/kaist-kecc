@@ -1,0 +1,26 @@
+name: CS420 HW2 IR generation
+on:
+  push:
+    branches: [edidada/cs420-hw2-irgen]
+  workflow_dispatch:
+jobs:
+  irgen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_MIN_STACK: 33554432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user-static
+      - run: |
+          mkdir -p results
+          cargo test --locked --test test_examples test_examples_irgen_small -- --exact --nocapture 2>&1 | tee results/irgen-small.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hw2-irgen
+          path: results/
