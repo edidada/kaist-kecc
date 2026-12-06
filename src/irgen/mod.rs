@@ -581,6 +581,730 @@ impl IrgenFunc<'_> {
         Ok(())
     }
 
+    fn expression_error(message: impl Into<String>) -> IrgenErrorMessage {
+        IrgenErrorMessage::Misc {
+            message: message.into(),
+        }
+    }
+
+    fn cast_value(
+        &mut self,
+        value: ir::Operand,
+        dtype: ir::Dtype,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        let dtype = dtype.set_const(false);
+        if value.dtype().set_const(false) == dtype {
+            return Ok(value);
+        }
+        if let ir::Operand::Constant(constant) = value {
+            return Ok(ir::Operand::constant(constant.typecast(dtype)));
+        }
+        context.insert_instruction(ir::Instruction::TypeCast {
+            value,
+            target_dtype: dtype,
+        })
+    }
+
+    fn offset_pointer(
+        &mut self,
+        ptr: ir::Operand,
+        index: ir::Operand,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        let dtype = ptr.dtype();
+        let inner = dtype
+            .get_pointer_inner()
+            .ok_or_else(|| Self::expression_error("pointer required"))?;
+        let size = inner
+            .size_align_of(self.structs)
+            .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+            .0;
+        let index = self.cast_value(index, ir::Dtype::LONG, context)?;
+        let scale = ir::Operand::constant(ir::Constant::int(size as u128, ir::Dtype::LONG));
+        let offset = context.insert_instruction(ir::Instruction::BinOp {
+            op: BinaryOperator::Multiply,
+            lhs: index,
+            rhs: scale,
+            dtype: ir::Dtype::LONG,
+        })?;
+        context.insert_instruction(ir::Instruction::GetElementPtr { ptr, offset, dtype })
+    }
+
+    fn load_or_decay(
+        &mut self,
+        ptr: ir::Operand,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        let dtype = ptr.dtype();
+        match dtype.get_pointer_inner() {
+            Some(ir::Dtype::Function { .. }) => Ok(ptr),
+            Some(ir::Dtype::Array { inner, .. }) => {
+                context.insert_instruction(ir::Instruction::GetElementPtr {
+                    ptr,
+                    offset: ir::Operand::constant(ir::Constant::int(0, ir::Dtype::LONG)),
+                    dtype: ir::Dtype::pointer(inner.deref().clone()),
+                })
+            }
+            _ => context.insert_instruction(ir::Instruction::Load { ptr }),
+        }
+    }
+
+    fn translate_lvalue(
+        &mut self,
+        expression: &Expression,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        match expression {
+            Expression::Identifier(name) => self
+                .symbol_table
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(&name.node.name).cloned())
+                .ok_or_else(|| {
+                    Self::expression_error(format!("unknown identifier {}", name.node.name))
+                }),
+            Expression::UnaryOperator(unary)
+                if unary.node.operator.node == UnaryOperator::Indirection =>
+            {
+                self.translate_expr(&unary.node.operand.node, context)
+            }
+            Expression::BinaryOperator(binary)
+                if binary.node.operator.node == BinaryOperator::Index =>
+            {
+                let left = self.translate_expr(&binary.node.lhs.node, context)?;
+                let right = self.translate_expr(&binary.node.rhs.node, context)?;
+                if left.dtype().get_pointer_inner().is_some() {
+                    self.offset_pointer(left, right, context)
+                } else {
+                    self.offset_pointer(right, left, context)
+                }
+            }
+            Expression::Member(member) => {
+                let ptr = if member.node.operator.node == MemberOperator::Direct {
+                    match self.translate_lvalue(&member.node.expression.node, context) {
+                        Ok(pointer) => pointer,
+                        Err(_) => {
+                            let value =
+                                self.translate_expr(&member.node.expression.node, context)?;
+                            let dtype = value.dtype();
+                            let name = self.alloc_tempid();
+                            let local = self.insert_alloc(Named::new(Some(name), dtype.clone()));
+                            let pointer = ir::Operand::register(local, ir::Dtype::pointer(dtype));
+                            let _stored = context.insert_instruction(ir::Instruction::Store {
+                                ptr: pointer.clone(),
+                                value,
+                            })?;
+                            pointer
+                        }
+                    }
+                } else {
+                    self.translate_expr(&member.node.expression.node, context)?
+                };
+                let dtype = ptr.dtype();
+                let structure = dtype
+                    .get_pointer_inner()
+                    .ok_or_else(|| Self::expression_error("struct pointer required"))?;
+                let (offset, field) = structure
+                    .get_offset_struct_field(&member.node.identifier.node.name, self.structs)
+                    .ok_or_else(|| Self::expression_error("unknown struct member"))?;
+                context.insert_instruction(ir::Instruction::GetElementPtr {
+                    ptr,
+                    offset: ir::Operand::constant(ir::Constant::int(
+                        offset as u128,
+                        ir::Dtype::LONG,
+                    )),
+                    dtype: ir::Dtype::pointer(field),
+                })
+            }
+            _ => Err(IrgenErrorMessage::RequireLvalue {
+                message: "assignment or address operand".into(),
+            }),
+        }
+    }
+
+    fn arithmetic_type(lhs: &ir::Dtype, rhs: &ir::Dtype) -> ir::Dtype {
+        if lhs.get_float_width().is_some() || rhs.get_float_width().is_some() {
+            return ir::Dtype::float(
+                lhs.get_float_width()
+                    .unwrap_or(0)
+                    .max(rhs.get_float_width().unwrap_or(0)),
+            );
+        }
+        let left_width = lhs.get_int_width().unwrap_or(32).max(32);
+        let right_width = rhs.get_int_width().unwrap_or(32).max(32);
+        let left_signed =
+            lhs.get_int_width().is_some_and(|width| width < 32) || lhs.is_int_signed();
+        let right_signed =
+            rhs.get_int_width().is_some_and(|width| width < 32) || rhs.is_int_signed();
+        let signed = if left_width == right_width {
+            left_signed && right_signed
+        } else if left_width > right_width {
+            left_signed
+        } else {
+            right_signed
+        };
+        ir::Dtype::int(left_width.max(right_width)).set_signed(signed)
+    }
+
+    fn unevaluated_type(
+        &mut self,
+        expression: &Expression,
+    ) -> Result<ir::Dtype, IrgenErrorMessage> {
+        let mut context = Context::new(self.alloc_bid());
+        let dtype = if matches!(
+            expression,
+            Expression::Identifier(_) | Expression::Member(_)
+        ) || matches!(expression, Expression::BinaryOperator(binary) if binary.node.operator.node == BinaryOperator::Index)
+        {
+            self.translate_lvalue(expression, &mut context)?
+                .dtype()
+                .get_pointer_inner()
+                .cloned()
+                .ok_or_else(|| Self::expression_error("invalid unevaluated lvalue"))?
+        } else {
+            self.translate_expr(expression, &mut context)?.dtype()
+        };
+        self.insert_block(context, ir::BlockExit::Unreachable);
+        Ok(dtype)
+    }
+
+    fn translate_expr(
+        &mut self,
+        expression: &Expression,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        match expression {
+            Expression::Constant(constant) => ir::Constant::try_from(&constant.node)
+                .map(ir::Operand::constant)
+                .map_err(|_| Self::expression_error("invalid constant")),
+            Expression::Identifier(_) | Expression::Member(_) => {
+                let ptr = self.translate_lvalue(expression, context)?;
+                self.load_or_decay(ptr, context)
+            }
+            Expression::SizeOfTy(size) => {
+                let dtype = ir::Dtype::try_from(&size.node.0.node)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .resolve_typedefs(self.typedefs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+                let size = dtype
+                    .size_align_of(self.structs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .0;
+                Ok(ir::Operand::constant(ir::Constant::int(
+                    size as u128,
+                    ir::Dtype::LONG.set_signed(false),
+                )))
+            }
+            Expression::SizeOfVal(size) => {
+                let dtype = self.unevaluated_type(&size.node.0.node)?;
+                let size = dtype
+                    .size_align_of(self.structs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .0;
+                Ok(ir::Operand::constant(ir::Constant::int(
+                    size as u128,
+                    ir::Dtype::LONG.set_signed(false),
+                )))
+            }
+            Expression::AlignOf(alignment) => {
+                let dtype = ir::Dtype::try_from(&alignment.node.0.node)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .resolve_typedefs(self.typedefs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+                let align = dtype
+                    .size_align_of(self.structs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .1;
+                Ok(ir::Operand::constant(ir::Constant::int(
+                    align as u128,
+                    ir::Dtype::LONG.set_signed(false),
+                )))
+            }
+            Expression::Comma(expressions) => {
+                let mut value = ir::Operand::constant(ir::Constant::unit());
+                for expression in expressions.iter() {
+                    value = self.translate_expr(&expression.node, context)?;
+                }
+                Ok(value)
+            }
+            Expression::Cast(cast) => {
+                let dtype = ir::Dtype::try_from(&cast.node.type_name.node)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .resolve_typedefs(self.typedefs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+                let value = self.translate_expr(&cast.node.expression.node, context)?;
+                self.cast_value(value, dtype, context)
+            }
+            Expression::UnaryOperator(unary) => {
+                let unary = &unary.node;
+                let op = &unary.operator.node;
+                if *op == UnaryOperator::Address {
+                    return self.translate_lvalue(&unary.operand.node, context);
+                }
+                if *op == UnaryOperator::Indirection {
+                    let ptr = self.translate_expr(&unary.operand.node, context)?;
+                    return context.insert_instruction(ir::Instruction::Load { ptr });
+                }
+                if matches!(
+                    op,
+                    UnaryOperator::PreIncrement
+                        | UnaryOperator::PreDecrement
+                        | UnaryOperator::PostIncrement
+                        | UnaryOperator::PostDecrement
+                ) {
+                    let ptr = self.translate_lvalue(&unary.operand.node, context)?;
+                    let old =
+                        context.insert_instruction(ir::Instruction::Load { ptr: ptr.clone() })?;
+                    let dtype = old.dtype();
+                    let increasing = matches!(
+                        op,
+                        UnaryOperator::PreIncrement | UnaryOperator::PostIncrement
+                    );
+                    let new = if dtype.get_pointer_inner().is_some() {
+                        let step = ir::Operand::constant(ir::Constant::int(
+                            if increasing { 1 } else { u128::MAX },
+                            ir::Dtype::LONG,
+                        ));
+                        self.offset_pointer(old.clone(), step, context)?
+                    } else {
+                        let one = ir::Operand::constant(if dtype.get_float_width().is_some() {
+                            ir::Constant::float(1.0, dtype.clone())
+                        } else {
+                            ir::Constant::int(1, dtype.clone())
+                        });
+                        context.insert_instruction(ir::Instruction::BinOp {
+                            op: if increasing {
+                                BinaryOperator::Plus
+                            } else {
+                                BinaryOperator::Minus
+                            },
+                            lhs: old.clone(),
+                            rhs: one,
+                            dtype,
+                        })?
+                    };
+                    let _stored = context.insert_instruction(ir::Instruction::Store {
+                        ptr,
+                        value: new.clone(),
+                    })?;
+                    return Ok(
+                        if matches!(
+                            op,
+                            UnaryOperator::PostIncrement | UnaryOperator::PostDecrement
+                        ) {
+                            old
+                        } else {
+                            new
+                        },
+                    );
+                }
+                let operand = self.translate_expr(&unary.operand.node, context)?;
+                if *op == UnaryOperator::Complement {
+                    let dtype = Self::arithmetic_type(&operand.dtype(), &ir::Dtype::INT);
+                    let operand = self.cast_value(operand, dtype.clone(), context)?;
+                    let mask = ir::Operand::constant(ir::Constant::int(u128::MAX, dtype.clone()));
+                    return context.insert_instruction(ir::Instruction::BinOp {
+                        op: BinaryOperator::BitwiseXor,
+                        lhs: operand,
+                        rhs: mask,
+                        dtype,
+                    });
+                }
+                if *op == UnaryOperator::Negate {
+                    let operand = self.truth_value(operand, context)?;
+                    let value = context.insert_instruction(ir::Instruction::UnaryOp {
+                        op: op.clone(),
+                        operand,
+                        dtype: ir::Dtype::BOOL,
+                    })?;
+                    return self.cast_value(value, ir::Dtype::INT, context);
+                }
+                let dtype = if operand
+                    .dtype()
+                    .get_int_width()
+                    .is_some_and(|width| width < 32)
+                {
+                    ir::Dtype::INT
+                } else {
+                    operand.dtype()
+                };
+                let operand = self.cast_value(operand, dtype.clone(), context)?;
+                context.insert_instruction(ir::Instruction::UnaryOp {
+                    op: op.clone(),
+                    operand,
+                    dtype,
+                })
+            }
+
+            Expression::Conditional(choice) => {
+                let condition = self.translate_expr(&choice.node.condition.node, context)?;
+                let condition = self.truth_value(condition, context)?;
+                let yes = self.alloc_bid();
+                let no = self.alloc_bid();
+                let merge = self.alloc_bid();
+                self.finish_branch(context, condition, yes, no, yes);
+                let first = self.translate_expr(&choice.node.then_expression.node, context)?;
+                let first_context = mem::replace(context, Context::new(no));
+                let second = self.translate_expr(&choice.node.else_expression.node, context)?;
+                let dtype = if first.dtype().get_pointer_inner().is_some() {
+                    first.dtype()
+                } else {
+                    Self::arithmetic_type(&first.dtype(), &second.dtype())
+                };
+                let local_name = self.alloc_tempid();
+                let local = self.insert_alloc(Named::new(Some(local_name), dtype.clone()));
+                let ptr = ir::Operand::register(local, ir::Dtype::pointer(dtype.clone()));
+                let second = self.cast_value(second, dtype.clone(), context)?;
+                let _stored = context.insert_instruction(ir::Instruction::Store {
+                    ptr: ptr.clone(),
+                    value: second,
+                })?;
+                let second_context = mem::replace(context, first_context);
+                let first = self.cast_value(first, dtype, context)?;
+                let _stored = context.insert_instruction(ir::Instruction::Store {
+                    ptr: ptr.clone(),
+                    value: first,
+                })?;
+                self.finish_jump(context, merge, merge);
+                self.insert_block(
+                    second_context,
+                    ir::BlockExit::Jump {
+                        arg: ir::JumpArg::new(merge, Vec::new()),
+                    },
+                );
+                context.insert_instruction(ir::Instruction::Load { ptr })
+            }
+            Expression::BinaryOperator(binary) => {
+                let binary = &binary.node;
+                let op = binary.operator.node.clone();
+                if op == BinaryOperator::Index {
+                    let ptr = self.translate_lvalue(expression, context)?;
+                    return self.load_or_decay(ptr, context);
+                }
+
+                if matches!(op, BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr) {
+                    let left = self.translate_expr(&binary.lhs.node, context)?;
+                    let left = self.truth_value(left, context)?;
+                    let evaluate = self.alloc_bid();
+                    let skip = self.alloc_bid();
+                    let merge = self.alloc_bid();
+                    let local_name = self.alloc_tempid();
+                    let local = self.insert_alloc(Named::new(Some(local_name), ir::Dtype::BOOL));
+                    let ptr = ir::Operand::register(local, ir::Dtype::pointer(ir::Dtype::BOOL));
+                    let is_and = op == BinaryOperator::LogicalAnd;
+                    self.finish_branch(
+                        context,
+                        left,
+                        if is_and { evaluate } else { skip },
+                        if is_and { skip } else { evaluate },
+                        evaluate,
+                    );
+                    let right = self.translate_expr(&binary.rhs.node, context)?;
+                    let right = self.truth_value(right, context)?;
+                    let _stored = context.insert_instruction(ir::Instruction::Store {
+                        ptr: ptr.clone(),
+                        value: right,
+                    })?;
+                    self.finish_jump(context, merge, skip);
+                    let value = ir::Operand::constant(ir::Constant::int(
+                        u128::from(!is_and),
+                        ir::Dtype::BOOL,
+                    ));
+                    let _stored = context.insert_instruction(ir::Instruction::Store {
+                        ptr: ptr.clone(),
+                        value,
+                    })?;
+                    self.finish_jump(context, merge, merge);
+                    let value = context.insert_instruction(ir::Instruction::Load { ptr })?;
+                    return self.cast_value(value, ir::Dtype::INT, context);
+                }
+                let compound = match op {
+                    BinaryOperator::AssignMultiply => Some(BinaryOperator::Multiply),
+                    BinaryOperator::AssignDivide => Some(BinaryOperator::Divide),
+                    BinaryOperator::AssignModulo => Some(BinaryOperator::Modulo),
+                    BinaryOperator::AssignPlus => Some(BinaryOperator::Plus),
+                    BinaryOperator::AssignMinus => Some(BinaryOperator::Minus),
+                    BinaryOperator::AssignShiftLeft => Some(BinaryOperator::ShiftLeft),
+                    BinaryOperator::AssignShiftRight => Some(BinaryOperator::ShiftRight),
+                    BinaryOperator::AssignBitwiseAnd => Some(BinaryOperator::BitwiseAnd),
+                    BinaryOperator::AssignBitwiseOr => Some(BinaryOperator::BitwiseOr),
+                    BinaryOperator::AssignBitwiseXor => Some(BinaryOperator::BitwiseXor),
+                    _ => None,
+                };
+                if let Some(operation) = compound {
+                    let ptr = self.translate_lvalue(&binary.lhs.node, context)?;
+                    let left =
+                        context.insert_instruction(ir::Instruction::Load { ptr: ptr.clone() })?;
+                    let right = self.translate_expr(&binary.rhs.node, context)?;
+                    let dtype = Self::arithmetic_type(&left.dtype(), &right.dtype());
+                    let original = left.dtype();
+                    let lhs = self.cast_value(left, dtype.clone(), context)?;
+                    let rhs = self.cast_value(right, dtype.clone(), context)?;
+                    let value = context.insert_instruction(ir::Instruction::BinOp {
+                        op: operation,
+                        lhs,
+                        rhs,
+                        dtype,
+                    })?;
+                    let value = self.cast_value(value, original, context)?;
+                    let _stored = context.insert_instruction(ir::Instruction::Store {
+                        ptr,
+                        value: value.clone(),
+                    })?;
+                    return Ok(value);
+                }
+
+                if op == BinaryOperator::Assign {
+                    let ptr = self.translate_lvalue(&binary.lhs.node, context)?;
+                    let value = self.translate_expr(&binary.rhs.node, context)?;
+                    let dtype = ptr
+                        .dtype()
+                        .get_pointer_inner()
+                        .cloned()
+                        .ok_or_else(|| Self::expression_error("assignment requires pointer"))?;
+                    let value = self.cast_value(value, dtype, context)?;
+                    let _stored = context.insert_instruction(ir::Instruction::Store {
+                        ptr,
+                        value: value.clone(),
+                    })?;
+                    return Ok(value);
+                }
+                let lhs = self.translate_expr(&binary.lhs.node, context)?;
+                let rhs = self.translate_expr(&binary.rhs.node, context)?;
+                if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus)
+                    && lhs.dtype().get_pointer_inner().is_some()
+                    && rhs.dtype().get_int_width().is_some()
+                {
+                    let rhs = if op == BinaryOperator::Minus {
+                        let dtype = rhs.dtype();
+                        context.insert_instruction(ir::Instruction::UnaryOp {
+                            op: UnaryOperator::Minus,
+                            operand: rhs,
+                            dtype,
+                        })?
+                    } else {
+                        rhs
+                    };
+                    return self.offset_pointer(lhs, rhs, context);
+                }
+                if op == BinaryOperator::Plus
+                    && rhs.dtype().get_pointer_inner().is_some()
+                    && lhs.dtype().get_int_width().is_some()
+                {
+                    return self.offset_pointer(rhs, lhs, context);
+                }
+                let dtype = Self::arithmetic_type(&lhs.dtype(), &rhs.dtype());
+                let lhs = self.cast_value(lhs, dtype.clone(), context)?;
+                let rhs = self.cast_value(rhs, dtype.clone(), context)?;
+                let result = if matches!(
+                    op,
+                    BinaryOperator::Less
+                        | BinaryOperator::Greater
+                        | BinaryOperator::LessOrEqual
+                        | BinaryOperator::GreaterOrEqual
+                        | BinaryOperator::Equals
+                        | BinaryOperator::NotEquals
+                ) {
+                    ir::Dtype::BOOL
+                } else {
+                    dtype
+                };
+                let comparison = result == ir::Dtype::BOOL;
+                let value = context.insert_instruction(ir::Instruction::BinOp {
+                    op,
+                    lhs,
+                    rhs,
+                    dtype: result,
+                })?;
+                if comparison {
+                    self.cast_value(value, ir::Dtype::INT, context)
+                } else {
+                    Ok(value)
+                }
+            }
+            Expression::Call(call) => {
+                let callee = self.translate_expr(&call.node.callee.node, context)?;
+                let dtype = callee.dtype();
+                let (ret, parameters) = dtype
+                    .get_pointer_inner()
+                    .and_then(ir::Dtype::get_function_inner)
+                    .ok_or_else(|| IrgenErrorMessage::NeedFunctionOrFunctionPointer {
+                        callee: callee.clone(),
+                    })?;
+                if parameters.len() != call.node.arguments.len() {
+                    return Err(Self::expression_error("argument count mismatch"));
+                }
+                let mut args = Vec::with_capacity(parameters.len());
+                for (expression, dtype) in call.node.arguments.iter().zip(parameters) {
+                    let value = self.translate_expr(&expression.node, context)?;
+                    args.push(self.cast_value(value, dtype.clone(), context)?);
+                }
+                context.insert_instruction(ir::Instruction::Call {
+                    callee,
+                    args,
+                    return_type: ret.clone(),
+                })
+            }
+            _ => Err(Self::expression_error(format!(
+                "expression translation pending: {expression:?}"
+            ))),
+        }
+    }
+
+    fn initialize_local(
+        &mut self,
+        ptr: ir::Operand,
+        dtype: &ir::Dtype,
+        initializer: Option<&Initializer>,
+        context: &mut Context,
+    ) -> Result<(), IrgenErrorMessage> {
+        if let Some(Initializer::Expression(expression)) = initializer {
+            let value = self.translate_expr(&expression.node, context)?;
+            let value = self.cast_value(value, dtype.clone(), context)?;
+            let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
+            return Ok(());
+        }
+        let elements = match initializer {
+            Some(Initializer::List(items)) => Some(items),
+            _ => None,
+        };
+        let mut fields = Vec::new();
+        match dtype {
+            ir::Dtype::Array { inner, size } => {
+                let stride = inner
+                    .size_align_of(self.structs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .0;
+                for index in 0..*size {
+                    fields.push((index * stride, inner.deref().clone()));
+                }
+            }
+            ir::Dtype::Struct { name, .. } => {
+                let structure = name
+                    .as_ref()
+                    .and_then(|name| self.structs.get(name))
+                    .and_then(Option::as_ref)
+                    .unwrap_or(dtype);
+                let members = structure
+                    .get_struct_fields()
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Self::expression_error("incomplete struct initializer"))?;
+                let offsets = &structure
+                    .get_struct_size_align_offsets()
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Self::expression_error("missing struct layout"))?
+                    .2;
+                for (member, offset) in members.iter().zip(offsets) {
+                    fields.push((*offset, member.deref().clone()));
+                }
+            }
+            _ => {
+                if let Some(items) = elements {
+                    if items.len() > 1 {
+                        return Err(Self::expression_error("too many scalar initializers"));
+                    }
+                    return self.initialize_local(
+                        ptr,
+                        dtype,
+                        items.first().map(|item| &item.node.initializer.node),
+                        context,
+                    );
+                }
+                let value = ir::Operand::constant(
+                    ir::Constant::int(0, ir::Dtype::INT).typecast(dtype.clone().set_const(false)),
+                );
+                let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
+                return Ok(());
+            }
+        }
+        if elements.is_some_and(|items| items.len() > fields.len()) {
+            return Err(Self::expression_error("too many aggregate initializers"));
+        }
+        for (index, (offset, field)) in fields.into_iter().enumerate() {
+            let child = context.insert_instruction(ir::Instruction::GetElementPtr {
+                ptr: ptr.clone(),
+                offset: ir::Operand::constant(ir::Constant::int(offset as u128, ir::Dtype::LONG)),
+                dtype: ir::Dtype::pointer(field.clone()),
+            })?;
+            let initializer = elements
+                .and_then(|items| items.get(index))
+                .map(|item| &item.node.initializer.node);
+            self.initialize_local(child, &field, initializer, context)?;
+        }
+        Ok(())
+    }
+
+    fn translate_local_decl(
+        &mut self,
+        declaration: &Declaration,
+        context: &mut Context,
+    ) -> Result<(), IrgenErrorMessage> {
+        let (base, _) = ir::Dtype::try_from_ast_declaration_specifiers(&declaration.specifiers)
+            .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+        for declarator in &declaration.declarators {
+            let name = name_of_declarator(&declarator.node.declarator.node);
+            let dtype = base
+                .clone()
+                .with_ast_declarator(&declarator.node.declarator.node)
+                .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                .deref()
+                .clone()
+                .resolve_typedefs(self.typedefs)
+                .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+            let local = self.insert_alloc(Named::new(Some(name.clone()), dtype.clone()));
+            let ptr = ir::Operand::register(local, ir::Dtype::pointer(dtype.clone()));
+            self.insert_symbol_table_entry(name, ptr.clone())?;
+            if let Some(initializer) = &declarator.node.initializer {
+                self.initialize_local(ptr, &dtype, Some(&initializer.node), context)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn truth_value(
+        &mut self,
+        value: ir::Operand,
+        context: &mut Context,
+    ) -> Result<ir::Operand, IrgenErrorMessage> {
+        let zero = ir::Constant::int(0, ir::Dtype::INT).typecast(value.dtype());
+        context.insert_instruction(ir::Instruction::BinOp {
+            op: BinaryOperator::NotEquals,
+            lhs: value,
+            rhs: ir::Operand::constant(zero),
+            dtype: ir::Dtype::BOOL,
+        })
+    }
+
+    fn finish_jump(&mut self, context: &mut Context, target: ir::BlockId, next: ir::BlockId) {
+        let completed = mem::replace(context, Context::new(next));
+        self.insert_block(
+            completed,
+            ir::BlockExit::Jump {
+                arg: ir::JumpArg::new(target, Vec::new()),
+            },
+        );
+    }
+
+    fn finish_branch(
+        &mut self,
+        context: &mut Context,
+        condition: ir::Operand,
+        yes: ir::BlockId,
+        no: ir::BlockId,
+        next: ir::BlockId,
+    ) {
+        let completed = mem::replace(context, Context::new(next));
+        self.insert_block(
+            completed,
+            ir::BlockExit::ConditionalJump {
+                condition,
+                arg_then: ir::JumpArg::new(yes, Vec::new()),
+                arg_else: ir::JumpArg::new(no, Vec::new()),
+            },
+        );
+    }
+
     /// Transalte a C statement `stmt` under the current block `context`, with `continue` block
     /// `bid_continue` and break block `bid_break`.
     fn translate_stmt(
@@ -590,7 +1314,201 @@ impl IrgenFunc<'_> {
         bid_continue: Option<ir::BlockId>,
         bid_break: Option<ir::BlockId>,
     ) -> Result<(), IrgenError> {
-        todo!()
+        let result: Result<(), IrgenErrorMessage> = (|| {
+            match stmt {
+                Statement::Compound(items) => {
+                    self.enter_scope();
+                    for item in items {
+                        match &item.node {
+                            BlockItem::Statement(statement) => self
+                                .translate_stmt(&statement.node, context, bid_continue, bid_break)
+                                .map_err(|error| error.message)?,
+                            BlockItem::Declaration(declaration) => {
+                                self.translate_local_decl(&declaration.node, context)?
+                            }
+                            _ => return Err(Self::expression_error("unsupported block item")),
+                        }
+                    }
+                    self.exit_scope();
+                }
+                Statement::Expression(expression) => {
+                    if let Some(expression) = expression {
+                        let _value = self.translate_expr(&expression.node, context)?;
+                    }
+                }
+                Statement::If(statement) => {
+                    let condition = self.translate_expr(&statement.node.condition.node, context)?;
+                    let condition = self.truth_value(condition, context)?;
+                    let yes = self.alloc_bid();
+                    let no = self.alloc_bid();
+                    let merge = self.alloc_bid();
+                    self.finish_branch(context, condition, yes, no, yes);
+                    self.translate_stmt(
+                        &statement.node.then_statement.node,
+                        context,
+                        bid_continue,
+                        bid_break,
+                    )
+                    .map_err(|error| error.message)?;
+                    self.finish_jump(context, merge, no);
+                    if let Some(otherwise) = &statement.node.else_statement {
+                        self.translate_stmt(&otherwise.node, context, bid_continue, bid_break)
+                            .map_err(|error| error.message)?;
+                    }
+                    self.finish_jump(context, merge, merge);
+                }
+                Statement::While(statement) => {
+                    let test = self.alloc_bid();
+                    let body = self.alloc_bid();
+                    let after = self.alloc_bid();
+                    self.finish_jump(context, test, test);
+                    let condition =
+                        self.translate_expr(&statement.node.expression.node, context)?;
+                    let condition = self.truth_value(condition, context)?;
+                    self.finish_branch(context, condition, body, after, body);
+                    self.translate_stmt(
+                        &statement.node.statement.node,
+                        context,
+                        Some(test),
+                        Some(after),
+                    )
+                    .map_err(|error| error.message)?;
+                    self.finish_jump(context, test, after);
+                }
+                Statement::DoWhile(statement) => {
+                    let body = self.alloc_bid();
+                    let test = self.alloc_bid();
+                    let after = self.alloc_bid();
+                    self.finish_jump(context, body, body);
+                    self.translate_stmt(
+                        &statement.node.statement.node,
+                        context,
+                        Some(test),
+                        Some(after),
+                    )
+                    .map_err(|error| error.message)?;
+                    self.finish_jump(context, test, test);
+                    let condition =
+                        self.translate_expr(&statement.node.expression.node, context)?;
+                    let condition = self.truth_value(condition, context)?;
+                    self.finish_branch(context, condition, body, after, after);
+                }
+                Statement::For(statement) => {
+                    self.enter_scope();
+                    match &statement.node.initializer.node {
+                        ForInitializer::Empty => (),
+                        ForInitializer::Expression(expression) => {
+                            let _value = self.translate_expr(&expression.node, context)?;
+                        }
+                        ForInitializer::Declaration(declaration) => {
+                            self.translate_local_decl(&declaration.node, context)?
+                        }
+                        _ => return Err(Self::expression_error("unsupported for initializer")),
+                    }
+                    let test = self.alloc_bid();
+                    let body = self.alloc_bid();
+                    let step = self.alloc_bid();
+                    let after = self.alloc_bid();
+                    self.finish_jump(context, test, test);
+                    if let Some(condition) = &statement.node.condition {
+                        let condition = self.translate_expr(&condition.node, context)?;
+                        let condition = self.truth_value(condition, context)?;
+                        self.finish_branch(context, condition, body, after, body);
+                    } else {
+                        self.finish_jump(context, body, body);
+                    }
+                    self.translate_stmt(
+                        &statement.node.statement.node,
+                        context,
+                        Some(step),
+                        Some(after),
+                    )
+                    .map_err(|error| error.message)?;
+                    self.finish_jump(context, step, step);
+                    if let Some(expression) = &statement.node.step {
+                        let _value = self.translate_expr(&expression.node, context)?;
+                    }
+                    self.finish_jump(context, test, after);
+                    self.exit_scope();
+                }
+                Statement::Switch(statement) => {
+                    let value = self.translate_expr(&statement.node.expression.node, context)?;
+                    let after = self.alloc_bid();
+                    let Statement::Compound(items) = &statement.node.statement.node else {
+                        return Err(Self::expression_error("switch requires compound body"));
+                    };
+                    let mut arms = Vec::new();
+                    let mut cases = Vec::new();
+                    let mut default = ir::JumpArg::new(after, Vec::new());
+                    for item in items {
+                        let BlockItem::Statement(label) = &item.node else {
+                            return Err(Self::expression_error("switch requires case labels"));
+                        };
+                        let Statement::Labeled(label) = &label.node else {
+                            return Err(Self::expression_error("switch requires case labels"));
+                        };
+                        let bid = self.alloc_bid();
+                        match &label.node.label.node {
+                            Label::Case(expression) => {
+                                let constant = ir::Constant::try_from(&expression.node)
+                                    .map_err(|_| Self::expression_error("nonconstant switch case"))?
+                                    .typecast(value.dtype());
+                                cases.push((constant, ir::JumpArg::new(bid, Vec::new())));
+                            }
+                            Label::Default => default = ir::JumpArg::new(bid, Vec::new()),
+                            _ => return Err(Self::expression_error("unsupported switch label")),
+                        }
+                        arms.push((bid, &label.node.statement.node));
+                    }
+                    let first = arms.first().map_or(after, |(bid, _)| *bid);
+                    let completed = mem::replace(context, Context::new(first));
+                    self.insert_block(
+                        completed,
+                        ir::BlockExit::Switch {
+                            value,
+                            default,
+                            cases,
+                        },
+                    );
+                    for (index, (_, body)) in arms.iter().enumerate() {
+                        self.translate_stmt(body, context, bid_continue, Some(after))
+                            .map_err(|error| error.message)?;
+                        let next = arms.get(index + 1).map_or(after, |(bid, _)| *bid);
+                        self.finish_jump(context, after, next);
+                    }
+                }
+                Statement::Continue | Statement::Break => {
+                    let target = if matches!(stmt, Statement::Continue) {
+                        bid_continue
+                    } else {
+                        bid_break
+                    }
+                    .ok_or_else(|| {
+                        Self::expression_error("break/continue outside loop or switch")
+                    })?;
+                    let next = self.alloc_bid();
+                    self.finish_jump(context, target, next);
+                }
+                Statement::Return(expression) => {
+                    let value = if let Some(expression) = expression {
+                        let value = self.translate_expr(&expression.node, context)?;
+                        self.cast_value(value, self.return_type.clone(), context)?
+                    } else {
+                        ir::Operand::constant(ir::Constant::unit())
+                    };
+                    let next = self.alloc_bid();
+                    let completed = mem::replace(context, Context::new(next));
+                    self.insert_block(completed, ir::BlockExit::Return { value });
+                }
+                _ => {
+                    return Err(Self::expression_error(format!(
+                        "statement translation pending: {stmt:?}"
+                    )));
+                }
+            }
+            Ok(())
+        })();
+        result.map_err(|message| IrgenError::new(format!("{stmt:?}"), message))
     }
 
     /// Translate initial parameter declarations of the functions to IR.
@@ -666,7 +1584,19 @@ impl IrgenFunc<'_> {
         name_of_params: &[String],
         context: &mut Context,
     ) -> Result<(), IrgenErrorMessage> {
-        todo!()
+        for (index, (dtype, name)) in signature.params.iter().zip(name_of_params).enumerate() {
+            self.phinodes_init
+                .push(Named::new(Some(name.clone()), dtype.clone()));
+            let local = self.insert_alloc(Named::new(Some(name.clone()), dtype.clone()));
+            let pointer = ir::Operand::register(local, ir::Dtype::pointer(dtype.clone()));
+            let value = ir::Operand::register(ir::RegisterId::arg(bid_init, index), dtype.clone());
+            let _stored = context.insert_instruction(ir::Instruction::Store {
+                ptr: pointer.clone(),
+                value,
+            })?;
+            self.insert_symbol_table_entry(name.clone(), pointer)?;
+        }
+        Ok(())
     }
 }
 

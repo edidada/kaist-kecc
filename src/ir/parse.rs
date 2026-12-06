@@ -9,7 +9,7 @@ use crate::utils::AssertSupported;
 
 peg::parser! {
     grammar ir_parse() for str {
-        rule whitespace() = quiet!{[' ' | '\n' | '\t']}
+        rule whitespace() = quiet!{[' ' | '\r' | '\n' | '\t']}
 
         rule _() = whitespace()*
 
@@ -160,8 +160,8 @@ peg::parser! {
             }
 
         rule allocation() -> (usize, Named<Dtype>)
-            = "%l" number:number() ":" dtype:dtype() ":" name:id() {
-                (number, Named::new(Some(name), dtype))
+            = "%l" number:number() ":" dtype:dtype() name:(":" name:id() { name })? {
+                (number, Named::new(name, dtype))
             }
 
         rule block() -> (BlockId, Block)
@@ -385,9 +385,12 @@ peg::parser! {
                 BlockExit::Return { value }
             }
         /
-            "unreachable" {
+            ("unreachable" / "<unreachable>" (_ ";" $([^'\n' | '\r']*))?) {
                 BlockExit::Unreachable
             }
+
+        rule integer_constant() -> u128
+            = n:$(['0'..='9']+) {? n.parse().map_err(|_| "128-bit integer") }
 
         rule constant() -> Constant =
             f:float_number() {
@@ -398,12 +401,12 @@ peg::parser! {
                 Constant::minus(Constant::float(f, Dtype::float(64))) // TODO: the right dtype
             }
         /
-            n:number() {
-                Constant::int(n as _, Dtype::int(128)) // TODO: the right dtype
+            n:integer_constant() {
+                Constant::int(n, Dtype::int(128)) // TODO: the right dtype
             }
         /
-            "-" n:number() {
-                Constant::minus(Constant::int(n as _, Dtype::int(128))) // TODO: the right dtype
+            "-" n:integer_constant() {
+                Constant::minus(Constant::int(n, Dtype::int(128))) // TODO: the right dtype
             }
         /
             "undef" {
@@ -522,6 +525,8 @@ peg::parser! {
             }
 
         rule ast_expression() -> ast::Expression =
+            "(" _ expression:ast_expression() _ ")" { expression }
+        /
             constant:ast_constant() {
                 let constant = Box::new(span::Node::new(constant, span::Span::none()));
                 ast::Expression::Constant(constant)
