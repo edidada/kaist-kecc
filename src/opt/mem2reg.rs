@@ -241,7 +241,7 @@ impl Optimize<FunctionDefinition> for Mem2regInner {
             let block = code.blocks.get_mut(&bid).expect("rename block");
             for (iid, instruction) in block.instructions.iter_mut().enumerate() {
                 instruction_operands(instruction, |operand| substitute(operand, &replacements));
-                match instruction.deref() {
+                match &**instruction {
                     Instruction::Load {
                         ptr:
                             Operand::Register {
@@ -251,7 +251,7 @@ impl Optimize<FunctionDefinition> for Mem2regInner {
                     } if promotable.contains(aid) => {
                         let _old =
                             replacements.insert(RegisterId::temp(bid, iid), values[aid].clone());
-                        *instruction.deref_mut() = Instruction::Nop;
+                        **instruction = Instruction::Nop;
                         changed = true;
                     }
                     Instruction::Store {
@@ -267,7 +267,7 @@ impl Optimize<FunctionDefinition> for Mem2regInner {
                             RegisterId::temp(bid, iid),
                             Operand::Constant(Constant::unit()),
                         );
-                        *instruction.deref_mut() = Instruction::Nop;
+                        **instruction = Instruction::Nop;
                         changed = true;
                     }
                     _ => {}
