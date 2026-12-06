@@ -1089,6 +1089,89 @@ impl IrgenFunc<'_> {
         }
     }
 
+    fn initialize_local(
+        &mut self,
+        ptr: ir::Operand,
+        dtype: &ir::Dtype,
+        initializer: Option<&Initializer>,
+        context: &mut Context,
+    ) -> Result<(), IrgenErrorMessage> {
+        if let Some(Initializer::Expression(expression)) = initializer {
+            let value = self.translate_expr(&expression.node, context)?;
+            let value = self.cast_value(value, dtype.clone(), context)?;
+            let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
+            return Ok(());
+        }
+        let elements = match initializer {
+            Some(Initializer::List(items)) => Some(items),
+            _ => None,
+        };
+        let mut fields = Vec::new();
+        match dtype {
+            ir::Dtype::Array { inner, size } => {
+                let stride = inner
+                    .size_align_of(self.structs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .0;
+                for index in 0..*size {
+                    fields.push((index * stride, inner.deref().clone()));
+                }
+            }
+            ir::Dtype::Struct { name, .. } => {
+                let structure = name
+                    .as_ref()
+                    .and_then(|name| self.structs.get(name))
+                    .and_then(Option::as_ref)
+                    .unwrap_or(dtype);
+                let members = structure
+                    .get_struct_fields()
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Self::expression_error("incomplete struct initializer"))?;
+                let offsets = &structure
+                    .get_struct_size_align_offsets()
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Self::expression_error("missing struct layout"))?
+                    .2;
+                for (member, offset) in members.iter().zip(offsets) {
+                    fields.push((*offset, member.deref().clone()));
+                }
+            }
+            _ => {
+                if let Some(items) = elements {
+                    if items.len() > 1 {
+                        return Err(Self::expression_error("too many scalar initializers"));
+                    }
+                    return self.initialize_local(
+                        ptr,
+                        dtype,
+                        items.first().map(|item| &item.node.initializer.node),
+                        context,
+                    );
+                }
+                let value = ir::Operand::constant(
+                    ir::Constant::int(0, ir::Dtype::INT).typecast(dtype.clone().set_const(false)),
+                );
+                let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
+                return Ok(());
+            }
+        }
+        if elements.is_some_and(|items| items.len() > fields.len()) {
+            return Err(Self::expression_error("too many aggregate initializers"));
+        }
+        for (index, (offset, field)) in fields.into_iter().enumerate() {
+            let child = context.insert_instruction(ir::Instruction::GetElementPtr {
+                ptr: ptr.clone(),
+                offset: ir::Operand::constant(ir::Constant::int(offset as u128, ir::Dtype::LONG)),
+                dtype: ir::Dtype::pointer(field.clone()),
+            })?;
+            let initializer = elements
+                .and_then(|items| items.get(index))
+                .map(|item| &item.node.initializer.node);
+            self.initialize_local(child, &field, initializer, context)?;
+        }
+        Ok(())
+    }
+
     fn translate_local_decl(
         &mut self,
         declaration: &Declaration,
@@ -1110,12 +1193,7 @@ impl IrgenFunc<'_> {
             let ptr = ir::Operand::register(local, ir::Dtype::pointer(dtype.clone()));
             self.insert_symbol_table_entry(name, ptr.clone())?;
             if let Some(initializer) = &declarator.node.initializer {
-                let Initializer::Expression(expression) = &initializer.node else {
-                    return Err(Self::expression_error("aggregate initializer pending"));
-                };
-                let value = self.translate_expr(&expression.node, context)?;
-                let value = self.cast_value(value, dtype, context)?;
-                let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
+                self.initialize_local(ptr, &dtype, Some(&initializer.node), context)?;
             }
         }
         Ok(())
