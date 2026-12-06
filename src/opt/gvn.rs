@@ -157,6 +157,39 @@ impl Optimize<FunctionDefinition> for GvnInner {
         loop {
             let snapshot = code.blocks.clone();
             let mut changed = false;
+            // A phi whose incoming values are congruent has that same value.
+            // Inspect edges separately: two arms from one predecessor may pass
+            // different arguments to the same destination.
+            for (bid, block) in &snapshot {
+                if *bid == code.bid_init || !reachable.contains(bid) {
+                    continue;
+                }
+                for aid in 0..block.phinodes.len() {
+                    let rid = RegisterId::arg(*bid, aid);
+                    if aliases.contains_key(&rid) {
+                        continue;
+                    }
+                    let mut candidates = Vec::new();
+                    for pred in &predecessors[bid] {
+                        let mut exit = snapshot[pred].exit.clone();
+                        exit.walk_jump_args(|arg| {
+                            if arg.bid == *bid {
+                                let mut value = arg.args[aid].clone();
+                                canonical(&mut value, &aliases);
+                                if !matches!(&value, Operand::Register { rid: owner, .. } if *owner == rid) {
+                                    candidates.push(value);
+                                }
+                            }
+                        });
+                    }
+                    if let Some(first) = candidates.first() {
+                        if candidates.iter().all(|value| value == first) {
+                            let _old = aliases.insert(rid, first.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
             for (bid, block) in &mut code.blocks {
                 if !reachable.contains(bid) {
                     continue;
@@ -317,6 +350,31 @@ impl Optimize<FunctionDefinition> for GvnInner {
                     }
                 }
             });
+        }
+        // Discard provisional phis that collapsed to a single incoming value.
+        // Renumber only newly created slots; preserve the original phi layout.
+        for (bid, phis) in &mut values.phis {
+            let mut retained = Vec::new();
+            for (key, value, args) in phis.drain(..) {
+                let entry = &values.entries[&(*bid, key)];
+                if *entry != value {
+                    if let Operand::Register { rid, .. } = &value {
+                        let _old = replacements.insert(*rid, entry.clone());
+                    }
+                } else {
+                    let renamed = Operand::Register {
+                        rid: RegisterId::arg(*bid, values.phi_base[bid] + retained.len()),
+                        dtype: value.dtype(),
+                    };
+                    if renamed != value {
+                        if let Operand::Register { rid, .. } = &value {
+                            let _old = replacements.insert(*rid, renamed);
+                        }
+                    }
+                    retained.push((key, value, args));
+                }
+            }
+            *phis = retained;
         }
         for (bid, phis) in &values.phis {
             for (key, _, _) in phis {
