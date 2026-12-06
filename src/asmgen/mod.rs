@@ -179,6 +179,98 @@ fn parts(
         .collect())
 }
 
+fn flatten_fields(
+    dtype: &ir::Dtype,
+    structs: &HashMap<String, Option<ir::Dtype>>,
+    base: usize,
+    fields: &mut Vec<(usize, ir::Dtype)>,
+) -> Result<(), ()> {
+    if fields.len() > 2 {
+        return Ok(());
+    }
+    match dtype {
+        ir::Dtype::Struct { name, .. } => {
+            let definition = structs
+                .get(name.as_ref().ok_or(())?)
+                .ok_or(())?
+                .as_ref()
+                .ok_or(())?;
+            let members = definition
+                .get_struct_fields()
+                .ok_or(())?
+                .as_ref()
+                .ok_or(())?;
+            let (_, _, offsets) = definition
+                .get_struct_size_align_offsets()
+                .ok_or(())?
+                .as_ref()
+                .ok_or(())?;
+            for (member, offset) in members.iter().zip(offsets) {
+                flatten_fields(member, structs, base + offset, fields)?;
+            }
+        }
+        ir::Dtype::Array { inner, size } => {
+            let stride = inner.size_align_of(structs).map_err(|_| ())?.0;
+            for index in 0..*size {
+                flatten_fields(inner, structs, base + index * stride, fields)?;
+                if fields.len() > 2 {
+                    break;
+                }
+            }
+        }
+        _ => fields.push((base, dtype.clone())),
+    }
+    Ok(())
+}
+
+fn argument_parts(
+    dtype: &ir::Dtype,
+    structs: &HashMap<String, Option<ir::Dtype>>,
+    preceding: &[ir::Dtype],
+) -> Result<Vec<(usize, ir::Dtype)>, ()> {
+    if matches!(dtype, ir::Dtype::Struct { .. }) {
+        let mut fields = Vec::new();
+        flatten_fields(dtype, structs, 0, &mut fields)?;
+        let floats = fields.iter().filter(|(_, field)| float(field)).count();
+        let integers = fields.len() - floats;
+        let used = locations(preceding.iter().cloned());
+        let used_float = used
+            .iter()
+            .filter(|r| matches!(r, Some(R::Arg(asm::RegisterType::FloatingPoint, _))))
+            .count();
+        let used_integer = used
+            .iter()
+            .filter(|r| matches!(r, Some(R::Arg(asm::RegisterType::Integer, _))))
+            .count();
+        if (1..=2).contains(&fields.len())
+            && floats > 0
+            && fields.iter().all(|(_, field)| scalar(field))
+            && used_float + floats <= 8
+            && used_integer + integers <= 8
+        {
+            return Ok(fields);
+        }
+    }
+    parts(dtype, structs)
+}
+
+fn piece_bits(dtype: &ir::Dtype) -> ir::Dtype {
+    match dtype {
+        ir::Dtype::Float { width, .. } => ir::Dtype::int(*width).set_signed(false),
+        _ => dtype.clone(),
+    }
+}
+
+fn write_piece(out: &mut Vec<A>, rs: R, destination: usize, dtype: &ir::Dtype) {
+    address(out, R::T6, destination);
+    out.push(A::SType {
+        instr: asm::SType::store(piece_bits(dtype)),
+        rs1: R::T6,
+        rs2: rs,
+        imm: asm::Immediate::Value(0),
+    });
+}
+
 struct FunctionEmitter<'a> {
     name: &'a str,
     definition: &'a ir::FunctionDefinition,
@@ -700,7 +792,7 @@ impl<'a> FunctionEmitter<'a> {
                 };
                 let mut components = Vec::new();
                 for arg in args {
-                    let pieces = parts(&arg.dtype(), self.structs)?;
+                    let pieces = argument_parts(&arg.dtype(), self.structs, &types)?;
                     for (_, dtype) in &pieces {
                         types.push(dtype.clone());
                     }
@@ -732,7 +824,7 @@ impl<'a> FunctionEmitter<'a> {
                                 address(out, R::T0, copies);
                             } else {
                                 self.operand(out, arg, R::T3)?;
-                                immediate(out, Imm::LD, R::T0, R::T3, offset);
+                                immediate(out, Imm::load(piece_bits(&dtype)), R::T0, R::T3, offset);
                             }
                         } else {
                             self.operand(out, arg, R::T0)?;
@@ -757,9 +849,19 @@ impl<'a> FunctionEmitter<'a> {
                 out.push(A::Pseudo(P::Jalr { rs: R::T0 }));
                 if aggregate_result {
                     if !hidden {
-                        write_slot(out, R::A0, destination);
-                        if result_size > 8 {
-                            write_slot(out, R::A1, destination + 8);
+                        let pieces = argument_parts(&result_type, self.structs, &[])?;
+                        let registers = locations(pieces.iter().map(|(_, dtype)| dtype.clone()));
+                        for ((offset, dtype), register) in pieces.into_iter().zip(registers) {
+                            let register = register.ok_or(())?;
+                            if float(&dtype) {
+                                float_out(out, &dtype, R::T0, register);
+                            } else {
+                                out.push(A::Pseudo(P::Mv {
+                                    rd: R::T0,
+                                    rs: register,
+                                }));
+                            }
+                            write_piece(out, R::T0, destination + offset, &dtype);
                         }
                     }
                     return Ok(());
@@ -797,7 +899,7 @@ impl<'a> FunctionEmitter<'a> {
         };
         let mut components = Vec::new();
         for phi in parameters {
-            let pieces = parts(phi, self.structs)?;
+            let pieces = argument_parts(phi, self.structs, &types)?;
             for (_, dtype) in &pieces {
                 types.push(dtype.clone());
             }
@@ -833,7 +935,7 @@ impl<'a> FunctionEmitter<'a> {
                         phi.size_align_of(self.structs).map_err(|_| ())?.0,
                     );
                 } else {
-                    write_slot(&mut prologue, R::T0, destination + offset);
+                    write_piece(&mut prologue, R::T0, destination + offset, &dtype);
                 }
             }
         }
@@ -900,9 +1002,26 @@ impl<'a> FunctionEmitter<'a> {
                             read_slot(&mut out, R::T1, self.frame - 16);
                             copy_bytes(&mut out, R::T1, R::T0, size);
                         } else {
-                            immediate(&mut out, Imm::LD, R::A0, R::T0, 0);
-                            if size > 8 {
-                                immediate(&mut out, Imm::LD, R::A1, R::T0, 8);
+                            let pieces = argument_parts(&value.dtype(), self.structs, &[])?;
+                            let registers =
+                                locations(pieces.iter().map(|(_, dtype)| dtype.clone()));
+                            for ((offset, dtype), register) in pieces.into_iter().zip(registers) {
+                                let register = register.ok_or(())?;
+                                immediate(
+                                    &mut out,
+                                    Imm::load(piece_bits(&dtype)),
+                                    R::T1,
+                                    R::T0,
+                                    offset,
+                                );
+                                if float(&dtype) {
+                                    float_in(&mut out, &dtype, register, R::T1);
+                                } else {
+                                    out.push(A::Pseudo(P::Mv {
+                                        rd: register,
+                                        rs: R::T1,
+                                    }));
+                                }
                             }
                         }
                     }
