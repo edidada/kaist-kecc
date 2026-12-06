@@ -32,13 +32,68 @@ pub struct SimplifyCfgEmpty {}
 
 impl Optimize<FunctionDefinition> for SimplifyCfgConstProp {
     fn optimize(&mut self, code: &mut FunctionDefinition) -> bool {
-        todo!()
+        let mut changed = false;
+        for block in code.blocks.values_mut() {
+            let target = match &block.exit {
+                BlockExit::ConditionalJump {
+                    condition,
+                    arg_then,
+                    arg_else,
+                } => {
+                    if arg_then == arg_else {
+                        Some(arg_then.clone())
+                    } else if let Operand::Constant(Constant::Int { value, .. }) = condition {
+                        Some(if *value == 0 { arg_else } else { arg_then }.clone())
+                    } else {
+                        None
+                    }
+                }
+                BlockExit::Switch {
+                    value,
+                    default,
+                    cases,
+                } => {
+                    if cases.iter().all(|(_, arg)| arg == default) {
+                        Some(default.clone())
+                    } else if let Operand::Constant(constant @ Constant::Int { .. }) = value {
+                        Some(
+                            cases
+                                .iter()
+                                .find(|(case, _)| case == constant)
+                                .map_or(default, |(_, arg)| arg)
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(arg) = target {
+                block.exit = BlockExit::Jump { arg };
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
 impl Optimize<FunctionDefinition> for SimplifyCfgReach {
     fn optimize(&mut self, code: &mut FunctionDefinition) -> bool {
-        todo!()
+        let mut reachable = HashSet::new();
+        let mut pending = vec![code.bid_init];
+        while let Some(bid) = pending.pop() {
+            if !reachable.insert(bid) {
+                continue;
+            }
+            if let Some(block) = code.blocks.get(&bid) {
+                let mut exit = block.exit.clone();
+                exit.walk_jump_args(|arg| pending.push(arg.bid));
+            }
+        }
+        let old_len = code.blocks.len();
+        code.blocks.retain(|bid, _| reachable.contains(bid));
+        old_len != code.blocks.len()
     }
 }
 

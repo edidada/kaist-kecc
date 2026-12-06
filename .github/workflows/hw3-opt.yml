@@ -1,0 +1,25 @@
+name: CS420 HW3 optimization
+on:
+  push:
+    branches: [edidada/cs420-hw3-opt]
+  workflow_dispatch:
+jobs:
+  optimize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_MIN_STACK: 33554432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: |
+          mkdir -p results
+          cargo test --locked --test cfg_initial -- --nocapture 2>&1 | tee results/cfg-initial.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hw3-opt
+          path: results/
