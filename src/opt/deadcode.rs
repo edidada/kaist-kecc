@@ -26,7 +26,7 @@ impl Optimize<FunctionDefinition> for DeadcodeInner {
         let mut allocations = Vec::new();
         for (aid, allocation) in code.allocations.drain(..).enumerate() {
             if used.contains(&RegisterId::local(aid)) {
-                let _ = replacements.insert(
+                let _previous = replacements.insert(
                     RegisterId::local(aid),
                     Operand::Register {
                         rid: RegisterId::local(allocations.len()),
@@ -47,7 +47,7 @@ impl Optimize<FunctionDefinition> for DeadcodeInner {
                 let retained = *bid == code.bid_init || used.contains(&RegisterId::arg(*bid, aid));
                 keep.push(retained);
                 if retained {
-                    let _ = replacements.insert(
+                    let _previous = replacements.insert(
                         RegisterId::arg(*bid, aid),
                         Operand::Register {
                             rid: RegisterId::arg(*bid, phinodes.len()),
@@ -60,15 +60,15 @@ impl Optimize<FunctionDefinition> for DeadcodeInner {
                 }
             }
             block.phinodes = phinodes;
-            let _ = phi_keep.insert(*bid, keep);
+            let _previous = phi_keep.insert(*bid, keep);
             let mut instructions = Vec::new();
             for (iid, instruction) in block.instructions.drain(..).enumerate() {
                 let rid = RegisterId::temp(*bid, iid);
                 if matches!(instruction.deref(), Instruction::Nop) {
-                    let _ = replacements.insert(rid, Operand::Constant(Constant::unit()));
+                    let _previous = replacements.insert(rid, Operand::Constant(Constant::unit()));
                     changed = true;
                 } else if !instruction.has_no_side_effects() || used.contains(&rid) {
-                    let _ = replacements.insert(
+                    let _previous = replacements.insert(
                         rid,
                         Operand::Register {
                             rid: RegisterId::temp(*bid, instructions.len()),

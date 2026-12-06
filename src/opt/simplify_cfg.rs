@@ -129,10 +129,10 @@ impl Optimize<FunctionDefinition> for SimplifyCfgMerge {
         let offset = code.blocks[&bid].instructions.len();
         let mut replacements = HashMap::new();
         for (index, value) in arg.args.into_iter().enumerate() {
-            let _ = replacements.insert(RegisterId::arg(arg.bid, index), value);
+            let _previous = replacements.insert(RegisterId::arg(arg.bid, index), value);
         }
         for (index, instruction) in successor.instructions.iter().enumerate() {
-            let _ = replacements.insert(
+            let _previous = replacements.insert(
                 RegisterId::temp(arg.bid, index),
                 Operand::Register {
                     rid: RegisterId::temp(bid, offset + index),
