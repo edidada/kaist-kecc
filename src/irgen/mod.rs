@@ -853,21 +853,33 @@ impl IrgenFunc<'_> {
                     let old =
                         context.insert_instruction(ir::Instruction::Load { ptr: ptr.clone() })?;
                     let dtype = old.dtype();
-                    let one = ir::Operand::constant(ir::Constant::int(1, dtype.clone()));
-                    let operation = if matches!(
+                    let increasing = matches!(
                         op,
                         UnaryOperator::PreIncrement | UnaryOperator::PostIncrement
-                    ) {
-                        BinaryOperator::Plus
+                    );
+                    let new = if dtype.get_pointer_inner().is_some() {
+                        let step = ir::Operand::constant(ir::Constant::int(
+                            if increasing { 1 } else { u128::MAX },
+                            ir::Dtype::LONG,
+                        ));
+                        self.offset_pointer(old.clone(), step, context)?
                     } else {
-                        BinaryOperator::Minus
+                        let one = ir::Operand::constant(if dtype.get_float_width().is_some() {
+                            ir::Constant::float(1.0, dtype.clone())
+                        } else {
+                            ir::Constant::int(1, dtype.clone())
+                        });
+                        context.insert_instruction(ir::Instruction::BinOp {
+                            op: if increasing {
+                                BinaryOperator::Plus
+                            } else {
+                                BinaryOperator::Minus
+                            },
+                            lhs: old.clone(),
+                            rhs: one,
+                            dtype,
+                        })?
                     };
-                    let new = context.insert_instruction(ir::Instruction::BinOp {
-                        op: operation,
-                        lhs: old.clone(),
-                        rhs: one,
-                        dtype,
-                    })?;
                     let _stored = context.insert_instruction(ir::Instruction::Store {
                         ptr,
                         value: new.clone(),
