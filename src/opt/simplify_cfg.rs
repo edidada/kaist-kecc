@@ -99,12 +99,103 @@ impl Optimize<FunctionDefinition> for SimplifyCfgReach {
 
 impl Optimize<FunctionDefinition> for SimplifyCfgMerge {
     fn optimize(&mut self, code: &mut FunctionDefinition) -> bool {
-        todo!()
+        let mut predecessors: HashMap<BlockId, HashSet<BlockId>> = HashMap::new();
+        for (bid, block) in &code.blocks {
+            let mut exit = block.exit.clone();
+            exit.walk_jump_args(|arg| {
+                predecessors.entry(arg.bid).or_default().insert(*bid);
+            });
+        }
+        let candidate = code.blocks.iter().find_map(|(bid, block)| {
+            let BlockExit::Jump { arg } = &block.exit else {
+                return None;
+            };
+            if arg.bid == *bid || arg.bid == code.bid_init {
+                return None;
+            }
+            if predecessors
+                .get(&arg.bid)
+                .is_some_and(|preds| preds.len() == 1)
+            {
+                Some((*bid, arg.clone()))
+            } else {
+                None
+            }
+        });
+        let Some((bid, arg)) = candidate else {
+            return false;
+        };
+        let mut successor = code.blocks.remove(&arg.bid).expect("successor block");
+        let offset = code.blocks[&bid].instructions.len();
+        let mut replacements = HashMap::new();
+        for (index, value) in arg.args.into_iter().enumerate() {
+            replacements.insert(RegisterId::arg(arg.bid, index), value);
+        }
+        for (index, instruction) in successor.instructions.iter().enumerate() {
+            replacements.insert(
+                RegisterId::temp(arg.bid, index),
+                Operand::Register {
+                    rid: RegisterId::temp(bid, offset + index),
+                    dtype: instruction.dtype(),
+                },
+            );
+        }
+        let block = code.blocks.get_mut(&bid).expect("predecessor block");
+        block.instructions.append(&mut successor.instructions);
+        block.exit = successor.exit;
+        for block in code.blocks.values_mut() {
+            block_operands(block, |operand| {
+                if let Operand::Register { rid, .. } = operand {
+                    if let Some(replacement) = replacements.get(rid) {
+                        *operand = replacement.clone();
+                    }
+                }
+            });
+        }
+        true
     }
 }
 
 impl Optimize<FunctionDefinition> for SimplifyCfgEmpty {
     fn optimize(&mut self, code: &mut FunctionDefinition) -> bool {
-        todo!()
+        // Redirect a single forwarding block per iteration. Retain the entry block,
+        // whose arguments are supplied by the caller rather than a CFG edge.
+        let candidate = code.blocks.iter().find_map(|(bid, block)| {
+            if *bid == code.bid_init || !block.instructions.is_empty() {
+                return None;
+            }
+            let BlockExit::Jump { arg } = &block.exit else {
+                return None;
+            };
+            if arg.bid == *bid {
+                return None;
+            }
+            Some((*bid, arg.clone()))
+        });
+        let Some((bid, target)) = candidate else {
+            return false;
+        };
+        for block in code.blocks.values_mut() {
+            block.exit.walk_jump_args(|incoming| {
+                if incoming.bid != bid {
+                    return;
+                }
+                let mut outgoing = target.clone();
+                for operand in &mut outgoing.args {
+                    if let Operand::Register {
+                        rid: RegisterId::Arg { bid: owner, aid },
+                        ..
+                    } = operand
+                    {
+                        if *owner == bid {
+                            *operand = incoming.args[*aid].clone();
+                        }
+                    }
+                }
+                *incoming = outgoing;
+            });
+        }
+        code.blocks.remove(&bid);
+        true
     }
 }

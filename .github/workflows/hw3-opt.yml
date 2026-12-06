@@ -18,6 +18,8 @@ jobs:
       - run: |
           mkdir -p results
           cargo test --locked --test cfg_initial -- --nocapture 2>&1 | tee results/cfg-initial.log
+      - run: cargo test --locked --test test_examples test_examples_simplify_cfg -- --exact --nocapture 2>&1 | tee results/cfg-full.log
+        if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

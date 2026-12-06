@@ -18,3 +18,20 @@ fn original_reachability_fixtures() {
         &mut FunctionPass::<SimplifyCfgReach>::default(),
     );
 }
+
+#[test]
+fn original_merge_fixture() {
+    kecc::test_opt(
+        &Path::new("examples/simplify_cfg/merge.input.ir"),
+        &Path::new("examples/simplify_cfg/merge.output.ir"),
+        &mut kecc::FunctionPass::<kecc::SimplifyCfgMerge>::default(),
+    );
+}
+#[test]
+fn original_empty_fixture() {
+    kecc::test_opt(
+        &Path::new("examples/simplify_cfg/empty.input.ir"),
+        &Path::new("examples/simplify_cfg/empty.output.ir"),
+        &mut kecc::FunctionPass::<kecc::SimplifyCfgEmpty>::default(),
+    );
+}
