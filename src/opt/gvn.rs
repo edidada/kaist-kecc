@@ -401,6 +401,7 @@ impl Optimize<FunctionDefinition> for GvnInner {
                 }
             });
         }
+        let mut renumbering = HashMap::new();
         // Discard provisional phis that collapsed to a single incoming value.
         // Renumber only newly created slots; preserve the original phi layout.
         for (bid, phis) in &mut values.phis {
@@ -418,7 +419,7 @@ impl Optimize<FunctionDefinition> for GvnInner {
                     };
                     if renamed != value {
                         if let Operand::Register { rid, .. } = &value {
-                            let _old = replacements.insert(*rid, renamed);
+                            let _old = renumbering.insert(*rid, renamed);
                         }
                     }
                     retained.push((key, value, args));
@@ -447,7 +448,16 @@ impl Optimize<FunctionDefinition> for GvnInner {
                     }
                 }
             });
-            block_operands(block, |operand| canonical(operand, &replacements));
+            block_operands(block, |operand| {
+                canonical(operand, &replacements);
+                // Apply index compaction simultaneously, after resolving old
+                // aliases; new indices can coincide with removed old slots.
+                if let Operand::Register { rid, .. } = operand {
+                    if let Some(value) = renumbering.get(rid) {
+                        *operand = value.clone();
+                    }
+                }
+            });
         }
         *code != before
     }
