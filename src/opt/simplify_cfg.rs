@@ -164,7 +164,7 @@ impl Optimize<FunctionDefinition> for SimplifyCfgEmpty {
             if let BlockExit::Jump { arg } = &block.exit {
                 if arg.bid != *bid {
                     if let Some(target) = snapshot.get(&arg.bid) {
-                        if target.instructions.is_empty() {
+                        if target.instructions.is_empty() && target.phinodes.is_empty() {
                             let mut exit = target.exit.clone();
                             exit_operands(&mut exit, |operand| {
                                 if let Operand::Register {
@@ -189,7 +189,7 @@ impl Optimize<FunctionDefinition> for SimplifyCfgEmpty {
                     let Some(target) = snapshot.get(&incoming.bid) else {
                         return;
                     };
-                    if !target.instructions.is_empty() {
+                    if !target.instructions.is_empty() || !target.phinodes.is_empty() {
                         return;
                     }
                     let BlockExit::Jump { arg } = &target.exit else {
