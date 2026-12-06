@@ -728,6 +728,28 @@ impl IrgenFunc<'_> {
         ir::Dtype::int(left_width.max(right_width)).set_signed(signed)
     }
 
+    fn unevaluated_type(
+        &mut self,
+        expression: &Expression,
+    ) -> Result<ir::Dtype, IrgenErrorMessage> {
+        let mut context = Context::new(self.alloc_bid());
+        let dtype = if matches!(
+            expression,
+            Expression::Identifier(_) | Expression::Member(_)
+        ) || matches!(expression, Expression::BinaryOperator(binary) if binary.node.operator.node == BinaryOperator::Index)
+        {
+            self.translate_lvalue(expression, &mut context)?
+                .dtype()
+                .get_pointer_inner()
+                .cloned()
+                .ok_or_else(|| Self::expression_error("invalid unevaluated lvalue"))?
+        } else {
+            self.translate_expr(expression, &mut context)?.dtype()
+        };
+        self.insert_block(context, ir::BlockExit::Unreachable);
+        Ok(dtype)
+    }
+
     fn translate_expr(
         &mut self,
         expression: &Expression,
@@ -740,6 +762,45 @@ impl IrgenFunc<'_> {
             Expression::Identifier(_) | Expression::Member(_) => {
                 let ptr = self.translate_lvalue(expression, context)?;
                 self.load_or_decay(ptr, context)
+            }
+            Expression::SizeOfTy(size) => {
+                let dtype = ir::Dtype::try_from(&size.node.0.node)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .resolve_typedefs(self.typedefs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+                let size = dtype
+                    .size_align_of(self.structs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .0;
+                Ok(ir::Operand::constant(ir::Constant::int(
+                    size as u128,
+                    ir::Dtype::LONG.set_signed(false),
+                )))
+            }
+            Expression::SizeOfVal(size) => {
+                let dtype = self.unevaluated_type(&size.node.0.node)?;
+                let size = dtype
+                    .size_align_of(self.structs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .0;
+                Ok(ir::Operand::constant(ir::Constant::int(
+                    size as u128,
+                    ir::Dtype::LONG.set_signed(false),
+                )))
+            }
+            Expression::AlignOf(alignment) => {
+                let dtype = ir::Dtype::try_from(&alignment.node.0.node)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .resolve_typedefs(self.typedefs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?;
+                let align = dtype
+                    .size_align_of(self.structs)
+                    .map_err(|dtype_error| IrgenErrorMessage::InvalidDtype { dtype_error })?
+                    .1;
+                Ok(ir::Operand::constant(ir::Constant::int(
+                    align as u128,
+                    ir::Dtype::LONG.set_signed(false),
+                )))
             }
             Expression::Comma(expressions) => {
                 let mut value = ir::Operand::constant(ir::Constant::unit());
