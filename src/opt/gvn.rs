@@ -43,6 +43,25 @@ struct AvailableValues {
 }
 
 impl AvailableValues {
+    fn can_materialize(
+        &self,
+        bid: BlockId,
+        expression: usize,
+        seen: &mut HashSet<BlockId>,
+    ) -> bool {
+        if !seen.insert(bid) {
+            return false;
+        }
+        let predecessors = &self.predecessors[&bid];
+        if predecessors.len() > 1 && !self.generated.contains_key(&(bid, expression)) {
+            return false;
+        }
+        predecessors.iter().all(|pred| {
+            self.generated.contains_key(&(*pred, expression))
+                || self.can_materialize(*pred, expression, &mut seen.clone())
+        })
+    }
+
     fn end(&mut self, bid: BlockId, expression: usize) -> Operand {
         if let Some(value) = self.generated.get(&(bid, expression)) {
             return value.clone();
@@ -342,7 +361,9 @@ impl Optimize<FunctionDefinition> for GvnInner {
                 let Some(key) = definitions.get(&rid) else {
                     return;
                 };
-                if values.incoming[bid].contains(key) {
+                if values.incoming[bid].contains(key)
+                    && values.can_materialize(*bid, *key, &mut HashSet::new())
+                {
                     let replacement = values.entry(*bid, *key);
                     if replacement != *operand {
                         let _old = replacements.insert(rid, replacement.clone());
