@@ -525,6 +525,8 @@ peg::parser! {
             }
 
         rule ast_expression() -> ast::Expression =
+            "(" _ expression:ast_expression() _ ")" { expression }
+        /
             constant:ast_constant() {
                 let constant = Box::new(span::Node::new(constant, span::Span::none()));
                 ast::Expression::Constant(constant)
