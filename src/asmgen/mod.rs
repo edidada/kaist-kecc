@@ -8,10 +8,50 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub struct Asmgen {}
 
+fn unary(out: &mut Vec<A>, instr: Op, rd: R, rs1: R) {
+    out.push(A::RType {
+        instr,
+        rd,
+        rs1,
+        rs2: None,
+    });
+}
+fn float(dtype: &ir::Dtype) -> bool {
+    matches!(dtype, ir::Dtype::Float { .. })
+}
+fn float_in(out: &mut Vec<A>, dtype: &ir::Dtype, rd: R, rs: R) {
+    unary(out, Op::fmv_int_to_float(dtype.clone()), rd, rs);
+}
+fn float_out(out: &mut Vec<A>, dtype: &ir::Dtype, rd: R, rs: R) {
+    unary(out, Op::fmv_float_to_int(dtype.clone()), rd, rs);
+}
+fn locations(types: impl IntoIterator<Item = ir::Dtype>) -> Vec<Option<R>> {
+    let mut integer = 0;
+    let mut floating = 0;
+    types
+        .into_iter()
+        .map(|dtype| {
+            if float(&dtype) && floating < 8 {
+                let result = R::arg(asm::RegisterType::FloatingPoint, floating);
+                floating += 1;
+                Some(result)
+            } else if integer < 8 {
+                let result = R::arg(asm::RegisterType::Integer, integer);
+                integer += 1;
+                Some(result)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
 fn scalar(dtype: &ir::Dtype) -> bool {
     matches!(
         dtype,
-        ir::Dtype::Unit { .. } | ir::Dtype::Pointer { .. } | ir::Dtype::Int { width: 1..=64, .. }
+        ir::Dtype::Unit { .. }
+            | ir::Dtype::Pointer { .. }
+            | ir::Dtype::Int { width: 1..=64, .. }
+            | ir::Dtype::Float { width: 32 | 64, .. }
     )
 }
 fn li(out: &mut Vec<A>, rd: R, value: u64) {
@@ -140,6 +180,14 @@ impl<'a> FunctionEmitter<'a> {
             return Err(());
         }
         match operand {
+            ir::Operand::Constant(ir::Constant::Float { value, width }) => {
+                let bits = if *width == 32 {
+                    (value.into_inner() as f32).to_bits() as u64
+                } else {
+                    value.into_inner().to_bits()
+                };
+                li(out, rd, bits);
+            }
             ir::Operand::Constant(ir::Constant::Int { value, .. }) => li(out, rd, *value as u64),
             ir::Operand::Constant(ir::Constant::Unit | ir::Constant::Undef { .. }) => {
                 li(out, rd, 0)
@@ -188,18 +236,161 @@ impl<'a> FunctionEmitter<'a> {
         if !scalar(&instruction.dtype()) {
             return Err(());
         }
+        if let ir::Instruction::TypeCast {
+            value,
+            target_dtype,
+        } = instruction
+        {
+            if float(&value.dtype()) || float(target_dtype) {
+                self.operand(out, value, R::T0)?;
+                if float(&value.dtype()) {
+                    float_in(out, &value.dtype(), R::FT0, R::T0);
+                }
+                match (float(&value.dtype()), float(target_dtype)) {
+                    (true, true) => {
+                        if value.dtype() != *target_dtype {
+                            unary(
+                                out,
+                                Op::FcvtFloatToFloat {
+                                    from: S::try_from(value.dtype())?,
+                                    to: S::try_from(target_dtype.clone())?,
+                                },
+                                R::FT0,
+                                R::FT0,
+                            );
+                        }
+                        float_out(out, target_dtype, R::T0, R::FT0);
+                    }
+                    (false, true) => {
+                        let source = ir::Dtype::int(64).set_signed(matches!(
+                            value.dtype(),
+                            ir::Dtype::Int {
+                                is_signed: true,
+                                ..
+                            }
+                        ));
+                        unary(
+                            out,
+                            Op::fcvt_int_to_float(source, target_dtype.clone()),
+                            R::FT0,
+                            R::T0,
+                        );
+                        float_out(out, target_dtype, R::T0, R::FT0);
+                    }
+                    (true, false) => {
+                        if target_dtype.get_int_width() == Some(1) {
+                            li(out, R::T1, 0);
+                            float_in(out, &value.dtype(), R::FT1, R::T1);
+                            binary(out, Op::feq(value.dtype()), R::T0, R::FT0, R::FT1);
+                            immediate(out, Imm::Xori, R::T0, R::T0, 1);
+                        } else {
+                            let target = ir::Dtype::int(64).set_signed(matches!(
+                                target_dtype,
+                                ir::Dtype::Int {
+                                    is_signed: true,
+                                    ..
+                                }
+                            ));
+                            unary(
+                                out,
+                                Op::fcvt_float_to_int(value.dtype(), target),
+                                R::T0,
+                                R::FT0,
+                            );
+                            normalize(out, R::T0, target_dtype);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                return Ok(());
+            }
+        }
+        if let ir::Instruction::BinOp { op, lhs, rhs, .. } = instruction {
+            if float(&lhs.dtype()) {
+                self.operand(out, lhs, R::T0)?;
+                self.operand(out, rhs, R::T1)?;
+                float_in(out, &lhs.dtype(), R::FT0, R::T0);
+                float_in(out, &rhs.dtype(), R::FT1, R::T1);
+                let size = S::try_from(lhs.dtype())?;
+                let operation = match op {
+                    ast::BinaryOperator::Plus => Op::Fadd(size),
+                    ast::BinaryOperator::Minus => Op::Fsub(size),
+                    ast::BinaryOperator::Multiply => Op::Fmul(size),
+                    ast::BinaryOperator::Divide => Op::Fdiv(size),
+                    ast::BinaryOperator::Equals | ast::BinaryOperator::NotEquals => Op::Feq(size),
+                    ast::BinaryOperator::Less | ast::BinaryOperator::Greater => Op::Flt(size),
+                    // <= is (a < b) || (a == b), preserving unordered NaNs.
+                    ast::BinaryOperator::LessOrEqual | ast::BinaryOperator::GreaterOrEqual => {
+                        let reverse = *op == ast::BinaryOperator::GreaterOrEqual;
+                        binary(
+                            out,
+                            Op::Flt(size),
+                            R::T0,
+                            if reverse { R::FT1 } else { R::FT0 },
+                            if reverse { R::FT0 } else { R::FT1 },
+                        );
+                        binary(out, Op::Feq(size), R::T1, R::FT0, R::FT1);
+                        binary(out, Op::Or, R::T0, R::T0, R::T1);
+                        return Ok(());
+                    }
+                    _ => return Err(()),
+                };
+                let comparison = !float(&instruction.dtype());
+                let reverse = *op == ast::BinaryOperator::Greater;
+                binary(
+                    out,
+                    operation,
+                    if comparison { R::T0 } else { R::FT0 },
+                    if reverse { R::FT1 } else { R::FT0 },
+                    if reverse { R::FT0 } else { R::FT1 },
+                );
+                if comparison {
+                    if *op == ast::BinaryOperator::NotEquals {
+                        immediate(out, Imm::Xori, R::T0, R::T0, 1);
+                    }
+                } else {
+                    float_out(out, &instruction.dtype(), R::T0, R::FT0);
+                }
+                return Ok(());
+            }
+        }
+        if let ir::Instruction::UnaryOp { op, operand, .. } = instruction {
+            if float(&operand.dtype()) {
+                self.operand(out, operand, R::T0)?;
+                match op {
+                    ast::UnaryOperator::Plus => {}
+                    ast::UnaryOperator::Minus => {
+                        float_in(out, &operand.dtype(), R::FT0, R::T0);
+                        out.push(A::Pseudo(P::fneg(operand.dtype(), R::FT0, R::FT0)));
+                        float_out(out, &operand.dtype(), R::T0, R::FT0);
+                    }
+                    _ => return Err(()),
+                }
+                return Ok(());
+            }
+        }
         match instruction {
             ir::Instruction::Nop => li(out, R::T0, 0),
             ir::Instruction::Value { value } => self.operand(out, value, R::T0)?,
             ir::Instruction::Load { ptr } => {
                 self.operand(out, ptr, R::T1)?;
-                immediate(out, Imm::load(instruction.dtype()), R::T0, R::T1, 0);
+                let dtype = if float(&instruction.dtype()) {
+                    ir::Dtype::int(instruction.dtype().get_float_width().ok_or(())?)
+                        .set_signed(false)
+                } else {
+                    instruction.dtype()
+                };
+                immediate(out, Imm::load(dtype), R::T0, R::T1, 0);
             }
             ir::Instruction::Store { ptr, value } => {
                 self.operand(out, ptr, R::T1)?;
                 self.operand(out, value, R::T0)?;
                 out.push(A::SType {
-                    instr: asm::SType::store(value.dtype()),
+                    instr: asm::SType::store(if float(&value.dtype()) {
+                        ir::Dtype::int(value.dtype().get_float_width().ok_or(())?)
+                    } else {
+                        value.dtype()
+                    }),
                     rs1: R::T1,
                     rs2: R::T0,
                     imm: asm::Immediate::Value(0),
@@ -314,23 +505,31 @@ impl<'a> FunctionEmitter<'a> {
                 binary(out, operation, R::T0, R::T0, R::T1);
             }
             ir::Instruction::Call { callee, args, .. } => {
-                for (index, arg) in args.iter().enumerate() {
+                let registers = locations(args.iter().map(HasDtype::dtype));
+                let mut stack = 0;
+                for (arg, register) in args.iter().zip(registers) {
                     self.operand(out, arg, R::T0)?;
-                    if index < 8 {
-                        out.push(A::Pseudo(P::Mv {
-                            rd: R::arg(asm::RegisterType::Integer, index),
-                            rs: R::T0,
-                        }));
+                    if let Some(rd) = register {
+                        if matches!(rd, R::Arg(asm::RegisterType::FloatingPoint, _)) {
+                            float_in(out, &arg.dtype(), rd, R::T0);
+                        } else {
+                            out.push(A::Pseudo(P::Mv { rd, rs: R::T0 }));
+                        }
                     } else {
-                        write_slot(out, R::T0, (index - 8) * 8);
+                        write_slot(out, R::T0, stack);
+                        stack += 8;
                     }
                 }
                 self.operand(out, callee, R::T0)?;
                 out.push(A::Pseudo(P::Jalr { rs: R::T0 }));
-                out.push(A::Pseudo(P::Mv {
-                    rd: R::T0,
-                    rs: R::A0,
-                }));
+                if float(&instruction.dtype()) {
+                    float_out(out, &instruction.dtype(), R::T0, R::FA0);
+                } else {
+                    out.push(A::Pseudo(P::Mv {
+                        rd: R::T0,
+                        rs: R::A0,
+                    }));
+                }
             }
         }
         normalize(out, R::T0, &instruction.dtype());
@@ -341,21 +540,22 @@ impl<'a> FunctionEmitter<'a> {
         li(&mut prologue, R::T0, self.frame as u64);
         binary(&mut prologue, Op::Sub(S::Double), R::Sp, R::Sp, R::T0);
         write_slot(&mut prologue, R::Ra, self.frame - 8);
-        for (index, phi) in self.definition.blocks[&self.definition.bid_init]
-            .phinodes
-            .iter()
-            .enumerate()
-        {
+        let parameters = &self.definition.blocks[&self.definition.bid_init].phinodes;
+        let registers = locations(parameters.iter().map(|phi| phi.deref().clone()));
+        let mut stack = 0;
+        for (index, (phi, register)) in parameters.iter().zip(registers).enumerate() {
             if !scalar(phi) {
                 return Err(());
             }
-            if index < 8 {
-                prologue.push(A::Pseudo(P::Mv {
-                    rd: R::T0,
-                    rs: R::arg(asm::RegisterType::Integer, index),
-                }));
+            if let Some(rs) = register {
+                if matches!(rs, R::Arg(asm::RegisterType::FloatingPoint, _)) {
+                    float_out(&mut prologue, phi, R::T0, rs);
+                } else {
+                    prologue.push(A::Pseudo(P::Mv { rd: R::T0, rs }));
+                }
             } else {
-                read_slot(&mut prologue, R::T0, self.frame + (index - 8) * 8);
+                read_slot(&mut prologue, R::T0, self.frame + stack);
+                stack += 8;
             }
             write_slot(
                 &mut prologue,
@@ -419,6 +619,9 @@ impl<'a> FunctionEmitter<'a> {
                 }
                 ir::BlockExit::Return { value } => {
                     self.operand(&mut out, value, R::A0)?;
+                    if float(&value.dtype()) {
+                        float_in(&mut out, &value.dtype(), R::FA0, R::A0);
+                    }
                     read_slot(&mut out, R::Ra, self.frame - 8);
                     li(&mut out, R::T0, self.frame as u64);
                     binary(&mut out, Op::Add(S::Double), R::Sp, R::Sp, R::T0);
@@ -467,6 +670,16 @@ impl Translate<ir::TranslationUnit> for Asmgen {
                             ir::Value::Int { value, .. } => (0..size)
                                 .map(|index| asm::Directive::Byte((value >> (index * 8)) as u8))
                                 .collect(),
+                            ir::Value::Float { value, width } => {
+                                let bits = if width == 32 {
+                                    (value.into_inner() as f32).to_bits() as u64
+                                } else {
+                                    value.into_inner().to_bits()
+                                };
+                                (0..size)
+                                    .map(|index| asm::Directive::Byte((bits >> (index * 8)) as u8))
+                                    .collect()
+                            }
                             _ => return Err(()),
                         }
                     } else {
