@@ -4,6 +4,42 @@ on:
     branches: [edidada/cs420-hw4-asm]
   workflow_dispatch:
 jobs:
+  course-grade-all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_MIN_STACK: 33554432
+      CPATH: /usr/local/include/csmith-2.3.0
+      PYTHONUNBUFFERED: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt, clippy
+      - run: mkdir -p results
+      - run: sudo apt-get update && sudo apt-get install -y g++ cmake m4 gcc-riscv64-linux-gnu qemu-user-static
+      - name: Install pinned Csmith for original grading script
+        run: |
+          git clone --depth 1 --branch csmith-2.3.0 https://github.com/csmith-project/csmith.git csmith
+          test "$(git -C csmith rev-parse HEAD)" = 30dccd73b78652c4719f36572994778a5b233a4e
+          git -C csmith rev-parse HEAD | tee results/csmith-sha.log
+          cmake -S csmith -B csmith/build -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build csmith/build --parallel 2
+          sudo cmake --install csmith/build
+          /usr/local/bin/csmith --version | tee results/csmith-version.log
+      - name: Unchanged complete course grading script
+        run: timeout 20m bash scripts/grade-all.sh 2>&1 | tee results/grade-all.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hw4-course-grade-all
+          path: |
+            results/
+            tests/test.c
+            tests/test_polished.c
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
