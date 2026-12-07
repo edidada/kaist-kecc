@@ -32,7 +32,15 @@ fn source_level_abi_and_aggregate_regressions() {
         ),
         (
             "huge_aggregate",
-            "struct Huge { int x[600]; }; struct Huge step(struct Huge p) { p.x[599]=p.x[599]+7; return p; } int main(void) { struct Huge a={{0}}; a.x[0]=11; a.x[599]=19; struct Huge b=step(a); return a.x[599]+b.x[599]+b.x[0]; }",
+            "struct Huge { int x[600]; }; struct Huge step(struct Huge p) { p.x[599]=p.x[599]+7; return p; } int main(void) { struct Huge a={0}; a.x[0]=11; a.x[599]=19; struct Huge b=step(a); return a.x[599]+b.x[599]+b.x[0]; }",
+        ),
+        (
+            "elided_rows",
+            "int main(void) { int a[2][3]={1,2,3,4}; return a[0][2]+a[1][0]+a[1][1]+a[1][2]; }",
+        ),
+        (
+            "elided_struct",
+            "struct P { int a[2]; int tail; }; int main(void) { struct P p={1,2,3}; return p.a[0]+p.a[1]+p.tail; }",
         ),
         (
             "recursion",

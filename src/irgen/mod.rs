@@ -1150,23 +1150,10 @@ impl IrgenFunc<'_> {
         }
     }
 
-    fn initialize_local(
-        &mut self,
-        ptr: ir::Operand,
+    fn initializer_fields(
+        &self,
         dtype: &ir::Dtype,
-        initializer: Option<&Initializer>,
-        context: &mut Context,
-    ) -> Result<(), IrgenErrorMessage> {
-        if let Some(Initializer::Expression(expression)) = initializer {
-            let value = self.translate_expr(&expression.node, context)?;
-            let value = self.cast_value(value, dtype.clone(), context)?;
-            let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
-            return Ok(());
-        }
-        let elements = match initializer {
-            Some(Initializer::List(items)) => Some(items),
-            _ => None,
-        };
+    ) -> Result<Vec<(usize, ir::Dtype)>, IrgenErrorMessage> {
         let mut fields = Vec::new();
         match dtype {
             ir::Dtype::Array { inner, size } => {
@@ -1197,38 +1184,90 @@ impl IrgenFunc<'_> {
                     fields.push((*offset, member.deref().clone()));
                 }
             }
-            _ => {
-                if let Some(items) = elements {
-                    if items.len() > 1 {
-                        return Err(Self::expression_error("too many scalar initializers"));
-                    }
-                    return self.initialize_local(
-                        ptr,
-                        dtype,
-                        items.first().map(|item| &item.node.initializer.node),
-                        context,
-                    );
-                }
-                let value = ir::Operand::constant(
-                    ir::Constant::int(0, ir::Dtype::INT).typecast(dtype.clone().set_const(false)),
-                );
-                let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
-                return Ok(());
-            }
+            _ => return Err(Self::expression_error("expected aggregate initializer")),
         }
-        if elements.is_some_and(|items| items.len() > fields.len()) {
-            return Err(Self::expression_error("too many aggregate initializers"));
+        Ok(fields)
+    }
+
+    fn initialize_elided(
+        &mut self,
+        ptr: ir::Operand,
+        dtype: &ir::Dtype,
+        items: &[Node<InitializerListItem>],
+        context: &mut Context,
+    ) -> Result<usize, IrgenErrorMessage> {
+        let Some(item) = items.first() else {
+            self.initialize_local(ptr, dtype, None, context)?;
+            return Ok(0);
+        };
+        let initializer = &item.node.initializer.node;
+        let aggregate = matches!(dtype, ir::Dtype::Array { .. } | ir::Dtype::Struct { .. });
+        let whole_struct = if let (ir::Dtype::Struct { .. }, Initializer::Expression(expression)) =
+            (dtype, initializer)
+        {
+            self.unevaluated_type(&expression.node)?.set_const(false)
+                == dtype.clone().set_const(false)
+        } else {
+            false
+        };
+        if !aggregate || matches!(initializer, Initializer::List(_)) || whole_struct {
+            self.initialize_local(ptr, dtype, Some(initializer), context)?;
+            return Ok(1);
         }
-        for (index, (offset, field)) in fields.into_iter().enumerate() {
+        self.initialize_aggregate_items(ptr, dtype, items, context)
+    }
+
+    fn initialize_aggregate_items(
+        &mut self,
+        ptr: ir::Operand,
+        dtype: &ir::Dtype,
+        items: &[Node<InitializerListItem>],
+        context: &mut Context,
+    ) -> Result<usize, IrgenErrorMessage> {
+        let mut consumed = 0;
+        for (offset, field) in self.initializer_fields(dtype)? {
             let child = context.insert_instruction(ir::Instruction::GetElementPtr {
                 ptr: ptr.clone(),
                 offset: ir::Operand::constant(ir::Constant::int(offset as u128, ir::Dtype::LONG)),
                 dtype: ir::Dtype::pointer(field.clone()),
             })?;
-            let initializer = elements
-                .and_then(|items| items.get(index))
-                .map(|item| &item.node.initializer.node);
-            self.initialize_local(child, &field, initializer, context)?;
+            consumed += self.initialize_elided(child, &field, &items[consumed..], context)?;
+        }
+        Ok(consumed)
+    }
+
+    fn initialize_local(
+        &mut self,
+        ptr: ir::Operand,
+        dtype: &ir::Dtype,
+        initializer: Option<&Initializer>,
+        context: &mut Context,
+    ) -> Result<(), IrgenErrorMessage> {
+        if let Some(Initializer::Expression(expression)) = initializer {
+            let value = self.translate_expr(&expression.node, context)?;
+            let value = self.cast_value(value, dtype.clone(), context)?;
+            let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
+            return Ok(());
+        }
+        let items = match initializer {
+            Some(Initializer::List(items)) => items.as_slice(),
+            _ => &[],
+        };
+        if matches!(dtype, ir::Dtype::Array { .. } | ir::Dtype::Struct { .. }) {
+            let consumed = self.initialize_aggregate_items(ptr, dtype, items, context)?;
+            if consumed != items.len() {
+                return Err(Self::expression_error("too many aggregate initializers"));
+            }
+        } else if let Some(item) = items.first() {
+            if items.len() > 1 {
+                return Err(Self::expression_error("too many scalar initializers"));
+            }
+            self.initialize_local(ptr, dtype, Some(&item.node.initializer.node), context)?;
+        } else {
+            let value = ir::Operand::constant(
+                ir::Constant::int(0, ir::Dtype::INT).typecast(dtype.clone().set_const(false)),
+            );
+            let _stored = context.insert_instruction(ir::Instruction::Store { ptr, value })?;
         }
         Ok(())
     }
