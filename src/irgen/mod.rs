@@ -737,12 +737,10 @@ impl IrgenFunc<'_> {
             lhs.get_int_width().is_some_and(|width| width < 32) || lhs.is_int_signed();
         let right_signed =
             rhs.get_int_width().is_some_and(|width| width < 32) || rhs.is_int_signed();
-        let signed = if left_width == right_width {
-            left_signed && right_signed
-        } else if left_width > right_width {
-            left_signed
-        } else {
-            right_signed
+        let signed = match left_width.cmp(&right_width) {
+            std::cmp::Ordering::Equal => left_signed && right_signed,
+            std::cmp::Ordering::Greater => left_signed,
+            std::cmp::Ordering::Less => right_signed,
         };
         ir::Dtype::int(left_width.max(right_width)).set_signed(signed)
     }
