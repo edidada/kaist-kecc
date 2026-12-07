@@ -15,6 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt, clippy
+      - run: mkdir -p results
+      - run: cargo fmt --all -- --check 2>&1 | tee results/fmt.log
+      - run: cargo clippy --locked 2>&1 | tee results/clippy.log
+        if: ${{ !cancelled() }}
       - run: |
           mkdir -p results
           cargo test --locked --test cfg_initial -- --nocapture 2>&1 | tee results/cfg-initial.log
@@ -30,6 +36,12 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test --locked --test optimization_independent -- --nocapture 2>&1 | tee results/independent.log
         if: ${{ !cancelled() }}
+      - name: Original optimization tests in release mode
+        if: ${{ !cancelled() }}
+        run: |
+          for pass in simplify_cfg mem2reg deadcode gvn optimize; do
+            cargo test --locked --release --test test_examples "test_examples_${pass}" -- --exact --nocapture 2>&1 | tee "results/release-${pass}.log"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
