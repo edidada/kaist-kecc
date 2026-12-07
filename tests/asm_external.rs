@@ -55,3 +55,92 @@ fn gcc_bidirectional_linkage() {
         );
     }
 }
+
+#[test]
+fn narrow_integer_register_and_stack_contract() {
+    let source = "long probe_u32(unsigned int x); long probe_u8(unsigned char x); long probe_u16(unsigned short x); long probe_i8(signed char x); long probe_stack(long a,long b,long c,long d,long e,long f,long g,long h,unsigned int x); long probe_return(void); unsigned int external_u32(void); unsigned int result(void) { return 0x80000001U; } int main(void) { return !(probe_u32(0x80000001U)==1 && probe_u8(255)==1 && probe_u16(65535)==1 && probe_i8(-1)==1 && probe_stack(1,2,3,4,5,6,7,8,0xffffffffU)==1 && probe_return()==1 && external_u32()==0x80000001U); }";
+    let probes = r#"
+.text
+.globl probe_u32
+probe_u32:
+  li t0, -2147483647
+  xor a0, a0, t0
+  seqz a0, a0
+  ret
+.globl probe_u8
+probe_u8:
+  li t0, 255
+  xor a0, a0, t0
+  seqz a0, a0
+  ret
+.globl probe_u16
+probe_u16:
+  li t0, 65535
+  xor a0, a0, t0
+  seqz a0, a0
+  ret
+.globl probe_i8
+probe_i8:
+  li t0, -1
+  xor a0, a0, t0
+  seqz a0, a0
+  ret
+.globl probe_stack
+probe_stack:
+  ld a0, 0(sp)
+  li t0, -1
+  xor a0, a0, t0
+  seqz a0, a0
+  ret
+.globl probe_return
+probe_return:
+  addi sp, sp, -16
+  sd ra, 8(sp)
+  call result
+  li t0, -2147483647
+  xor a0, a0, t0
+  seqz a0, a0
+  ld ra, 8(sp)
+  addi sp, sp, 16
+  ret
+.globl external_u32
+external_u32:
+  li a0, -2147483647
+  ret
+"#;
+    let directory = tempfile::tempdir().unwrap();
+    let source_path = directory.path().join("narrow.c");
+    fs::write(&source_path, source).unwrap();
+    let unit = Parse.translate(&source_path.as_path()).unwrap();
+    let ir = Irgen::default().translate(&unit).unwrap();
+    let assembly = Asmgen::default().translate(&ir).unwrap();
+    let assembly_path = directory.path().join("generated.S");
+    kecc::write(&assembly, &mut fs::File::create(&assembly_path).unwrap()).unwrap();
+    let probes_path = directory.path().join("probes.S");
+    fs::write(&probes_path, probes).unwrap();
+    let executable = directory.path().join("linked");
+    let output = Command::new("riscv64-linux-gnu-gcc")
+        .arg("-static")
+        .arg(&assembly_path)
+        .arg(&probes_path)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new("timeout")
+        .args(["10s", "qemu-riscv64-static"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

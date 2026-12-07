@@ -112,6 +112,15 @@ fn normalize(out: &mut Vec<A>, rd: R, dtype: &ir::Dtype) {
     }
 }
 
+fn abi_integer(out: &mut Vec<A>, register: R, dtype: &ir::Dtype) {
+    // Scalar values have already been normalized to their C type. RV64 then
+    // sign-extends the low 32 bits at an ABI boundary, including unsigned int.
+    if matches!(dtype, ir::Dtype::Int { width: 1..=32, .. }) {
+        immediate(out, Imm::Slli(S::Double), register, register, 32);
+        immediate(out, Imm::Srai(S::Double), register, register, 32);
+    }
+}
+
 fn copy_bytes(out: &mut Vec<A>, destination: R, source: R, size: usize) {
     // Every memory operand stays within the signed 12-bit immediate range.
     // Keep source/destination unchanged so a copy cannot invalidate later uses.
@@ -828,6 +837,7 @@ impl<'a> FunctionEmitter<'a> {
                             }
                         } else {
                             self.operand(out, arg, R::T0)?;
+                            abi_integer(out, R::T0, &arg.dtype());
                         }
                         if let Some(rd) = registers[register_index] {
                             if matches!(rd, R::Arg(asm::RegisterType::FloatingPoint, _)) {
@@ -995,6 +1005,7 @@ impl<'a> FunctionEmitter<'a> {
                 ir::BlockExit::Return { value } => {
                     if scalar(&value.dtype()) {
                         self.operand(&mut out, value, R::A0)?;
+                        abi_integer(&mut out, R::A0, &value.dtype());
                     } else {
                         let size = value.dtype().size_align_of(self.structs).map_err(|_| ())?.0;
                         self.operand(&mut out, value, R::T0)?;
