@@ -52,6 +52,9 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test --locked --release test_examples_asmgen -- --nocapture 2>&1 | tee results/release-asm.log
         if: ${{ !cancelled() }}
+      - name: Complete original example suite in release mode
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --release --test test_examples -- --nocapture 2>&1 | tee results/release-all-original.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

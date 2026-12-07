@@ -43,6 +43,26 @@ fn source_level_abi_and_aggregate_regressions() {
             "struct P { int a[2]; int tail; }; int main(void) { struct P p={1,2,3}; return p.a[0]+p.a[1]+p.tail; }",
         ),
         (
+            "global_rows",
+            "int a[2][3]={1,2,3,4}; int main(void) { return a[0][2]+a[1][0]+a[1][1]+a[1][2]; }",
+        ),
+        (
+            "global_struct",
+            "struct S { int a[2]; int tail; }; struct S s={1,2,3}; int main(void) { return s.a[0]+s.a[1]+s.tail; }",
+        ),
+        (
+            "global_zero",
+            "struct S { int a[600]; }; struct S s={0}; int main(void) { return s.a[0]+s.a[599]; }",
+        ),
+        (
+            "global_mixed_braces",
+            "int a[2][3]={{1},2,3}; int scalar={7}; int main(void) { return a[0][0]+a[0][1]+a[1][0]+a[1][1]+a[1][2]+scalar; }",
+        ),
+        (
+            "global_float",
+            "struct S { float a[2]; double tail; }; struct S s={1.5f,2.5f,3.0}; int main(void) { return (int)(s.a[0]+s.a[1]+s.tail); }",
+        ),
+        (
             "recursion",
             "int f(int n) { if(n<2) return 1; return n*f(n-1); } int main(void) { return f(5); }",
         ),
