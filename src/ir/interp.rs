@@ -232,61 +232,82 @@ impl Value {
                 }
                 _ => Err(()),
             },
-            ast::Initializer::List(items) => match dtype {
-                Dtype::Array { inner, size } => {
-                    let inner_dtype = inner.deref().clone();
-                    let num_of_items = items.len();
-                    let values = (0..*size)
-                        .map(|i| {
-                            if i < num_of_items {
-                                Self::try_from_initializer(
-                                    &items[i].node.initializer.node,
-                                    &inner_dtype,
-                                    structs,
-                                )
-                            } else {
-                                Self::default_from_dtype(&inner_dtype, structs)
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    Ok(Self::array(inner_dtype, values))
+            ast::Initializer::List(items) => {
+                if items.iter().any(|item| !item.node.designation.is_empty()) {
+                    return Err(());
                 }
-                Dtype::Struct { name, .. } => {
-                    let name = name.as_ref().expect("struct should have its name");
-                    let struct_type = structs
-                        .get(name)
-                        .expect("struct type matched with `name` must exist")
-                        .as_ref()
-                        .expect("`struct_type` must have its definition");
-                    let fields = struct_type
-                        .get_struct_fields()
-                        .expect("`struct_type` must be struct type")
-                        .as_ref()
-                        .expect("`fields` must be `Some`");
-
-                    let fields = fields
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| {
-                            let value = if let Some(item) = items.get(i) {
-                                Self::try_from_initializer(
-                                    &item.node.initializer.node,
-                                    f.deref(),
-                                    structs,
-                                )?
-                            } else {
-                                Self::default_from_dtype(f.deref(), structs)?
-                            };
-
-                            Ok(Named::new(f.name().cloned(), value))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    Ok(Self::structure(name.clone(), fields))
+                if matches!(dtype, Dtype::Array { .. } | Dtype::Struct { .. }) {
+                    let mut position = 0;
+                    let value = Self::aggregate_initializer(dtype, structs, items, &mut position)?;
+                    if position != items.len() {
+                        return Err(());
+                    }
+                    Ok(value)
+                } else {
+                    match items.as_slice() {
+                        [] => Self::default_from_dtype(dtype, structs),
+                        [item] => {
+                            Self::try_from_initializer(&item.node.initializer.node, dtype, structs)
+                        }
+                        _ => Err(()),
+                    }
                 }
-                _ => Err(()),
-            },
+            }
+        }
+    }
+
+    fn initializer_component(
+        dtype: &Dtype,
+        structs: &HashMap<String, Option<Dtype>>,
+        items: &[lang_c::span::Node<ast::InitializerListItem>],
+        position: &mut usize,
+    ) -> Result<Self, ()> {
+        let Some(item) = items.get(*position) else {
+            return Self::default_from_dtype(dtype, structs);
+        };
+        let initializer = &item.node.initializer.node;
+        if matches!(initializer, ast::Initializer::List(_))
+            || !matches!(dtype, Dtype::Array { .. } | Dtype::Struct { .. })
+        {
+            let value = Self::try_from_initializer(initializer, dtype, structs)?;
+            *position += 1;
+            Ok(value)
+        } else {
+            Self::aggregate_initializer(dtype, structs, items, position)
+        }
+    }
+
+    fn aggregate_initializer(
+        dtype: &Dtype,
+        structs: &HashMap<String, Option<Dtype>>,
+        items: &[lang_c::span::Node<ast::InitializerListItem>],
+        position: &mut usize,
+    ) -> Result<Self, ()> {
+        match dtype {
+            Dtype::Array { inner, size } => {
+                let values = (0..*size)
+                    .map(|_| Self::initializer_component(inner, structs, items, position))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Self::array(inner.deref().clone(), values))
+            }
+            Dtype::Struct { name, .. } => {
+                let name = name.as_ref().ok_or(())?;
+                let definition = structs.get(name).ok_or(())?.as_ref().ok_or(())?;
+                let fields = definition
+                    .get_struct_fields()
+                    .ok_or(())?
+                    .as_ref()
+                    .ok_or(())?;
+                let values = fields
+                    .iter()
+                    .map(|field| {
+                        let value = Self::initializer_component(field, structs, items, position)?;
+                        Ok(Named::new(field.name().cloned(), value))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Self::structure(name.clone(), values))
+            }
+            _ => Err(()),
         }
     }
 }

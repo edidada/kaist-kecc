@@ -40,7 +40,6 @@ use core::{fmt, mem};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 
-use itertools::izip;
 use lang_c::ast::*;
 use lang_c::driver::Parse;
 use lang_c::span::Node;
@@ -1701,44 +1700,7 @@ fn is_valid_initializer(
     dtype: &ir::Dtype,
     structs: &HashMap<String, Option<ir::Dtype>>,
 ) -> bool {
-    match initializer {
-        Initializer::Expression(expr) => match dtype {
-            ir::Dtype::Int { .. } | ir::Dtype::Float { .. } | ir::Dtype::Pointer { .. } => {
-                match &expr.node {
-                    Expression::Constant(_) => true,
-                    Expression::UnaryOperator(unary) => matches!(
-                        &unary.node.operator.node,
-                        UnaryOperator::Minus | UnaryOperator::Plus
-                    ),
-                    _ => false,
-                }
-            }
-            _ => false,
-        },
-        Initializer::List(items) => match dtype {
-            ir::Dtype::Array { inner, .. } => items
-                .iter()
-                .all(|i| is_valid_initializer(&i.node.initializer.node, inner, structs)),
-            ir::Dtype::Struct { name, .. } => {
-                let name = name.as_ref().expect("struct should have its name");
-                let struct_type = structs
-                    .get(name)
-                    .expect("struct type matched with `name` must exist")
-                    .as_ref()
-                    .expect("`struct_type` must have its definition");
-                let fields = struct_type
-                    .get_struct_fields()
-                    .expect("`struct_type` must be struct type")
-                    .as_ref()
-                    .expect("`fields` must be `Some`");
-
-                izip!(fields, items).all(|(f, i)| {
-                    is_valid_initializer(&i.node.initializer.node, f.deref(), structs)
-                })
-            }
-            _ => false,
-        },
-    }
+    ir::Value::try_from_initializer(initializer, dtype, structs).is_ok()
 }
 
 #[inline]
